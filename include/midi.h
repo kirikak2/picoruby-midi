@@ -167,6 +167,12 @@ void MIDI_Input_track_clock(midi_tmask_t bit);
  * know when their input is there (midi_timed_ring.h). */
 void MIDI_Input_kick(void);
 
+#if defined(MIDI_INPUT_POLLED)
+/* A host without tasks (MIDI_INPUT_POLLED) calls this from its loop instead
+ * of the input task running: one pass of what the task does. */
+void MIDI_Input_poll(void);
+#endif
+
 /* Stop background processing task */
 void MIDI_Input_stop(void);
 
