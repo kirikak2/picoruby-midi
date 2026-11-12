@@ -428,8 +428,13 @@ module MIDI
           end
           wait = due if due < wait
         end
-        if $__midi_filters__.size > 0
+        if $__midi_filters__.size > 0 && _filter_can_wait
           run_filters if _filter_wait(wait)
+        elsif $__midi_filters__.size > 0
+          # A host whose C cannot block (the MIDoRI simulator): sleep in the
+          # VM in short steps, so the host runs, then look at the queue
+          Kernel.sleep_ms(wait < 5 ? wait : 5)
+          run_filters if _filter_wait(0)
         else
           Kernel.sleep_ms(wait)
         end

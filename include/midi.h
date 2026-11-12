@@ -234,6 +234,10 @@ bool MIDI_Filter_pop(uint32_t *dst, midi_tmask_t *src, uint8_t *cin,
                      uint8_t *b1, uint8_t *b2, uint8_t *b3);
 /* Block up to timeout_ms until an event is queued. true if one is. */
 bool MIDI_Filter_wait(uint32_t timeout_ms);
+/* Whether MIDI_Filter_wait() can block. false on a host without tasks
+ * (MIDI_INPUT_POLLED): it returns at once there, and the caller sleeps in
+ * the VM instead so the host's loop gets the thread back. */
+bool MIDI_Filter_can_wait(void);
 /* Drop everything queued (a script's filters are gone, so are its events). */
 void MIDI_Filter_flush(void);
 

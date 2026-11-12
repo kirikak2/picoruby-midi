@@ -767,6 +767,17 @@ c_midi_filter_wait(mrbc_vm *vm, mrbc_value v[], int argc)
 }
 
 static void
+c_midi_filter_can_wait(mrbc_vm *vm, mrbc_value v[], int argc)
+{
+    (void)argc;
+    if (MIDI_Filter_can_wait()) {
+        SET_TRUE_RETURN();
+    } else {
+        SET_FALSE_RETURN();
+    }
+}
+
+static void
 c_midi_filter_flush(mrbc_vm *vm, mrbc_value v[], int argc)
 {
     MIDI_Filter_flush();
@@ -829,6 +840,7 @@ mrbc_midi_init(mrbc_vm *vm)
     mrbc_define_method(vm, module_MIDI, "_filter_clear", c_midi_filter_clear);
     mrbc_define_method(vm, module_MIDI, "_filter_pop", c_midi_filter_pop);
     mrbc_define_method(vm, module_MIDI, "_filter_wait", c_midi_filter_wait);
+    mrbc_define_method(vm, module_MIDI, "_filter_can_wait", c_midi_filter_can_wait);
     mrbc_define_method(vm, module_MIDI, "_filter_flush", c_midi_filter_flush);
     mrbc_define_method(vm, module_MIDI, "_filter_overflows", c_midi_filter_overflows);
     mrbc_define_method(vm, module_MIDI, "_external_bpm_from", c_midi_external_bpm_from);

@@ -66,6 +66,7 @@ module MIDI
 
     def _filter_pop; $stub[:queue].shift; end
     def _filter_wait(ms); !$stub[:queue].empty?; end
+    def _filter_can_wait; true; end
     def _filter_overflows; 0; end
     def _external_bpm_from(src); 120.0; end
     def _reset_external_clock_from(src); end

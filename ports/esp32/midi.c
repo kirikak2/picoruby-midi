@@ -1226,6 +1226,15 @@ bool MIDI_Filter_pop(uint32_t *dst, midi_tmask_t *src, uint8_t *cin,
     return true;
 }
 
+bool MIDI_Filter_can_wait(void)
+{
+#if defined(MIDI_INPUT_POLLED)
+    return false;
+#else
+    return true;
+#endif
+}
+
 bool MIDI_Filter_wait(uint32_t timeout_ms)
 {
     midi_filter_event_t ev;

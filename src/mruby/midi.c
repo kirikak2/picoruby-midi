@@ -331,6 +331,14 @@ mrb_midi_filter_wait(mrb_state *mrb, mrb_value self)
     return mrb_bool_value(MIDI_Filter_wait(ms > 0 ? (uint32_t)ms : 0));
 }
 
+/* MIDI._filter_can_wait -> whether _filter_wait blocks (MIDI_Filter_can_wait) */
+static mrb_value
+mrb_midi_filter_can_wait(mrb_state *mrb, mrb_value self)
+{
+    (void)mrb; (void)self;
+    return mrb_bool_value(MIDI_Filter_can_wait());
+}
+
 /* MIDI._filter_flush */
 static mrb_value
 mrb_midi_filter_flush(mrb_state *mrb, mrb_value self)
@@ -713,6 +721,8 @@ mrb_picoruby_midi_gem_init(mrb_state *mrb)
                                   mrb_midi_filter_pop, MRB_ARGS_NONE());
     mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_filter_wait),
                                   mrb_midi_filter_wait, MRB_ARGS_REQ(1));
+    mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_filter_can_wait),
+                                  mrb_midi_filter_can_wait, MRB_ARGS_NONE());
     mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_filter_flush),
                                   mrb_midi_filter_flush, MRB_ARGS_NONE());
     mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_filter_overflows),
