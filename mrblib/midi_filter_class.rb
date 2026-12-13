@@ -44,8 +44,8 @@ $__midi_device_resolver__ = nil
 
 module MIDI
   class Filter
-    KINDS = [:int, :enum, :bool, :note, :channel]
-    MAX_PARAMS = 8
+    KINDS = [:int, :enum, :bool, :note, :channel, :channels]
+    MAX_PARAMS = 16
     MAX_CHOICES = 8
     NAME_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789_"
     NAME_MAX = 15
@@ -144,7 +144,8 @@ module MIDI
       end
 
       # Declare a parameter. kind is :int (range:), :enum (choices:),
-      # :bool, :note (0..127) or :channel (nil or 0..15).
+      # :bool, :note (0..127), :channel (nil or 0..15) or :channels (a set
+      # of channels: a sorted Array of 0..15, [] for none).
       def param(name, kind, range: nil, choices: nil, default: nil, label: nil, step: 1)
         name = name.to_sym
         raise ArgumentError, "param #{name}: unknown kind #{kind.inspect}" unless KINDS.include?(kind)
@@ -170,6 +171,9 @@ module MIDI
         when :channel
           spec[:min] = -1
           spec[:max] = 15
+        when :channels
+          spec[:min] = 0
+          spec[:max] = 0xFFFF
         end
         spec[:default] = _default_for(spec, default)
         own = (_own[:params] ||= [])
@@ -229,13 +233,15 @@ module MIDI
           when :bool    then return false
           when :note    then return 60
           when :channel then return nil
+          when :channels then return []
           end
         end
         _normalize(spec, value)
       end
 
-      # A value for spec, kept in range: Integers for :enum are indexes and
-      # 0 / 1 are taken for :bool (what the screen and NVS keep)
+      # A value for spec, kept in range: Integers for :enum are indexes,
+      # 0 / 1 are taken for :bool and an Integer for :channels is a bit
+      # mask (what the screen and NVS keep)
       def _normalize(spec, value)
         case spec[:kind]
         when :int, :note
@@ -257,6 +263,19 @@ module MIDI
           return nil if value.nil? || (value.is_a?(Integer) && value < 0)
           v = value.to_i
           v > 15 ? 15 : v
+        when :channels
+          return [] if value.nil?
+          if value.is_a?(Integer)
+            list = []
+            16.times { |ch| list << ch if value & (1 << ch) != 0 }
+            return list
+          end
+          list = []
+          value.each do |ch|
+            ch = ch.to_i
+            list << ch if ch >= 0 && ch <= 15 && !list.include?(ch)
+          end
+          list.sort
         end
       end
 
@@ -266,6 +285,10 @@ module MIDI
         when :enum    then spec[:choices].index(value) || 0
         when :bool    then value ? 1 : 0
         when :channel then value.nil? ? -1 : value
+        when :channels
+          mask = 0
+          value.each { |ch| mask |= 1 << ch }
+          mask
         else value
         end
       end
