@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../include/midi_transport.h"
+#include "midi_transport.h"   /* picoruby-midi_transport */
 #include "../include/midi_route.h"
 
 #define EXPECT_EQ(a, b) do { \

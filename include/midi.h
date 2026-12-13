@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include "midi_transport.h"   /* midi_tmask_t */
+#include "midi_transport.h"   /* picoruby-midi_transport: midi_tmask_t */
 
 #ifdef __cplusplus
 extern "C" {
@@ -163,8 +163,8 @@ void MIDI_Input_add_packet_source(midi_tmask_t bit);
 void MIDI_Input_track_clock(midi_tmask_t bit);
 
 /* Have the input task make a pass now instead of at its next poll (any
- * task or esp_timer callback; not from an ISR). For packet sources that
- * know when their input is there (midi_timed_ring.h). */
+ * task or esp_timer callback; not from an ISR). A transport asks for it
+ * with MIDI_TRANSPORT_EV_DATA_READY (picoruby-midi_transport). */
 void MIDI_Input_kick(void);
 
 #if defined(MIDI_INPUT_POLLED)
@@ -252,15 +252,15 @@ void MIDI_Filter_flush(void);
  * NOTE: Ruby-side transport_id doubles as this mask, so each transport
  * must own a distinct bit. These three are the built-ins with their
  * historical values, reserved in the transport registry (see
- * midi_transport.h); other transport gems take bits from
+ * midi_transport.h of picoruby-midi_transport); other transport gems take bits from
  * MIDI_TRANSPORT_FIRST_DYNAMIC_BIT up with MIDI_transport_register().
  * MIDI_TRANSPORT_ALL deliberately covers only the physical outputs
  * (legacy fallback for unknown transports); the USB device transport and
  * registered transports are always addressed explicitly. */
-#define MIDI_TRANSPORT_USB         0x01  /* USB-MIDI host (USB-A) */
-#define MIDI_TRANSPORT_SAM2695     0x02  /* UART / SAM2695 synth */
+#define MIDI_TRANSPORT_USB         MIDI_TRANSPORT_BIT_USB_HOST    /* USB-MIDI host (USB-A) */
+#define MIDI_TRANSPORT_SAM2695     MIDI_TRANSPORT_BIT_UART        /* UART / SAM2695 synth */
 #define MIDI_TRANSPORT_ALL         0x03
-#define MIDI_TRANSPORT_USB_DEVICE  0x04  /* USB-MIDI device (USB-C, Tab5) */
+#define MIDI_TRANSPORT_USB_DEVICE  MIDI_TRANSPORT_BIT_USB_DEVICE  /* USB-MIDI device (USB-C, Tab5) */
 
 /* Maximum number of scheduled notes */
 #define MIDI_MAX_SCHEDULED_NOTES 32

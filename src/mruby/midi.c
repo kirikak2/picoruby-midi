@@ -20,7 +20,7 @@
 
 #include "../../include/midi.h"
 #include "../../include/midi_route.h"
-#include "../../include/midi_transport.h"
+#include "midi_transport.h"   /* picoruby-midi_transport */
 
 /* ========================================================================
  * MIDI::Clock (class methods: the one clock of the process)

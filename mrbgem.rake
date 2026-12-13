@@ -4,6 +4,9 @@ MRuby::Gem::Specification.new('picoruby-midi') do |spec|
   spec.summary = 'MIDI protocol layer (parser, scheduler, clock) for PicoRuby'
   spec.require_name = 'midi'
   spec.add_dependency 'picoruby-machine'
+  # The transport registry (midi_transport.h): the transport gems register
+  # there and report to the listener this gem sets (ports/esp32/midi.c)
+  spec.add_dependency 'picoruby-midi_transport', github: 'kirikak2/picoruby-midi_transport'
 
   # MIDI::Filter (named filters) takes keyword splats and class-level
   # declarations, which mruby/c does not have: mruby only

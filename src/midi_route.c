@@ -6,7 +6,7 @@
 
 #include <stddef.h>
 #include "../include/midi_route.h"
-#include "../include/midi_transport.h"
+#include "midi_transport.h"   /* picoruby-midi_transport */
 
 typedef struct {
     volatile midi_tmask_t src;   /* single transport bit; 0 = slot unused */
