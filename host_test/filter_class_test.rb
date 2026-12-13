@@ -154,9 +154,26 @@ check_raises("bad enum", "is not one of") { Shift.new(mode: :sideways) }
 check_raises("int needs a range", "needs range") do
   Class.new(MIDI::Filter) { param :x, :int }
 end
-check_raises("at most 8", "at most 8") do
-  Class.new(MIDI::Filter) { 9.times { |i| param "p#{i}".to_sym, :bool } }
+check_raises("at most 16", "at most 16") do
+  Class.new(MIDI::Filter) { 17.times { |i| param "p#{i}".to_sym, :bool } }
 end
+
+# :channels -- a set of channels (an Array of 0..15; a bit mask for the screen)
+class Chans < MIDI::Filter
+  param :to, :channels, default: [4, 0, 4]
+  param :none, :channels
+end
+cs = Chans.param_spec(:to)
+check "channels range is a 16-bit mask", [0, 0xFFFF], [cs[:min], cs[:max]]
+check "channels default sorted and unique", [0, 4], Chans.new.params[:to]
+check "channels default empty", [], Chans.new.params[:none]
+check "channels from a mask", [1, 15], Chans.new(to: 0x8002).params[:to]
+check "channels out of range dropped", [3], Chans.new(to: [3, 16, -1]).params[:to]
+check "channels nil is empty", [], Chans.new(to: nil).params[:to]
+check "code of channels", 0x8002, Chans._code(cs, [1, 15])
+check "code of no channels", 0, Chans._code(cs, [])
+ch = Chans.new
+check "set_param channels", [2, 9], ch.set_param(:to, [9, 2])
 
 proto = Shift.new(by: 5)
 copy = proto.instantiate(mode: :down)
