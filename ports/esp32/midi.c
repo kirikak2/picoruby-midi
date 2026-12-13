@@ -16,7 +16,7 @@
 #include "../../include/midi_parser.h"
 #include "../../include/midi_scheduler.h"
 #include "../../include/midi_clock_gen.h"
-#include "../../include/midi_transport.h"
+#include "midi_transport.h"   /* picoruby-midi_transport */
 #include "../../include/midi_route.h"
 #include "../../../picoruby-usb_midi_host/include/usb_midi_host.h"
 #include "../../../picoruby-usb_midi_device/include/usb_midi_device.h"
@@ -1048,6 +1048,55 @@ void MIDI_Input_stop(void)
 bool MIDI_Input_is_running(void)
 {
     return g_input_running;
+}
+
+/*
+ * What the transports report (picoruby-midi_transport's events). A transport
+ * gem registers itself and reports there without knowing picoruby-midi; this
+ * is where the input task hears of it:
+ *   REGISTERED    PACKET_SOURCE -> read it (MIDI_Input_add_packet_source),
+ *                 TRACK_CLOCK   -> measure its clock (MIDI_Input_track_clock)
+ *   CONNECTED     start again the input a disconnect stopped (MIDI::Input),
+ *                 or that routes made before the device came want
+ *   DISCONNECTED  the first USB host device: stop the input (MIDI::Input
+ *                 reads it; with routes left the task only drains its queues,
+ *                 see MIDI_Input_stop)
+ *   DATA_READY    wake the input task now
+ */
+static void transport_listener(midi_tmask_t bit, midi_transport_event_t ev, void *arg)
+{
+    (void)arg;
+    switch (ev) {
+    case MIDI_TRANSPORT_EV_REGISTERED: {
+        uint8_t flags = MIDI_transport_flags(bit);
+        if (flags & MIDI_TRANSPORT_F_PACKET_SOURCE) MIDI_Input_add_packet_source(bit);
+        if (flags & MIDI_TRANSPORT_F_TRACK_CLOCK) MIDI_Input_track_clock(bit);
+        break;
+    }
+    case MIDI_TRANSPORT_EV_CONNECTED:
+        if (MIDI_Input_was_started() && !MIDI_Input_is_running()) {
+            if (MIDI_Input_start() != 0) ESP_LOGW(INPUT_TAG, "Failed to restart the input task");
+        }
+        break;
+    case MIDI_TRANSPORT_EV_DISCONNECTED:
+        if (bit == MIDI_TRANSPORT_USB && MIDI_Input_is_running()) {
+            ESP_LOGI(INPUT_TAG, "Stopping MIDI input task due to disconnect");
+            MIDI_Input_stop();
+        }
+        break;
+    case MIDI_TRANSPORT_EV_DATA_READY:
+        MIDI_Input_kick();
+        break;
+    default:
+        break;
+    }
+}
+
+/* Before app_main; replays what registered earlier */
+__attribute__((constructor))
+static void listen_to_transports(void)
+{
+    MIDI_transport_set_listener(transport_listener, NULL);
 }
 
 /*

@@ -243,15 +243,18 @@ ports:
 - `src/midi_scheduler.c` - Note off scheduler (driven by `tick(now_us)`)
 - `src/midi_clock_gen.c` - Clock generator (driven by `tick(now_us)`;
   the ESP32 port keeps only its tempo and drives the clock from its timer)
-- `src/midi_transport_registry.c` - Transport registry: one bit of the
-  transport mask per transport
 - `src/midi_route.c` - Route table for `MIDI.route`
 - `ports/esp32/midi.c` - ESP32 port: the clock (an esp_timer; a transport
   and route source of its own), FreeRTOS input task
 
-Transports plug in via the `midi_transport_t` interface
-(`include/midi_transport.h`); per-transport gems implement it and
-register themselves with the input task.
+Transports plug in via the `midi_transport_t` interface of
+[picoruby-midi_transport](https://github.com/kirikak2/picoruby-midi_transport)
+(`midi_transport.h`), which this gem depends on: the transport registry,
+one bit of the transport mask per transport, lives there. Transport gems
+register themselves there and report connects, disconnects and input with
+`MIDI_transport_notify()`; the ESP32 port listens (`transport_listener` in
+`ports/esp32/midi.c`) and reads them with the input task. A transport gem
+needs picoruby-midi_transport only, not this gem.
 
 ## Notes
 
