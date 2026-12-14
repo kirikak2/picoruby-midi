@@ -279,29 +279,12 @@ module MIDI
 
     private
 
-    # Transport mask constants (must match midi.h's MIDI_TRANSPORT_*).
-    # The bit values intentionally coincide with the Transport interface's
-    # MIDI_TRANSPORT_ID_USB (1) and MIDI_TRANSPORT_ID_SERIAL (2) so a
-    # transport's id doubles as its mask bit on the trigger/batch path.
-    TRANSPORT_USB        = 0x01
-    TRANSPORT_SAM2695    = 0x02
-    TRANSPORT_ALL        = 0x03  # legacy fallback: physical outputs only
-    TRANSPORT_USB_DEVICE = 0x04  # ESP32 as USB-MIDI device (Tab5 USB-C)
-
-    # Determine transport mask using the transport's declared id, falling
-    # back to the legacy class-name match for transports that haven't yet
-    # exposed a transport_id (e.g. user-defined transports).
+    # The transport's bit in the transport registry (picoruby-midi_transport),
+    # which trigger / trigger_batch send by. Every transport gets its bit when
+    # it registers -- none is fixed -- so it is the transport's to tell; 0
+    # (nowhere) for one with no transport_id or not registered.
     def _get_transport_mask
-      if @transport.respond_to?(:transport_id)
-        @transport.transport_id
-      else
-        case @transport.class.to_s
-        when "USB_MIDI"        then TRANSPORT_USB
-        when "SAM2695"         then TRANSPORT_SAM2695
-        when "USB_MIDI_DEVICE" then TRANSPORT_USB_DEVICE
-        else                        TRANSPORT_ALL
-        end
-      end
+      @transport.respond_to?(:transport_id) ? @transport.transport_id : 0
     end
 
     # Helper to send a 3-byte channel message

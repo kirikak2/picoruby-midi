@@ -42,6 +42,25 @@ static midi_transport_t g_t[FAKES];
 
 static void reset_hits(void) { memset(g_hits, 0, sizeof(g_hits)); }
 
+/* Register `t` under `want` (free): no bit is reserved, so occupy the free
+ * bits below it with placeholders first, and free those again */
+static midi_tmask_t register_as(midi_tmask_t want, midi_transport_t *t)
+{
+    static midi_transport_t pad[16];
+    midi_tmask_t padded[16];
+    int n = 0;
+    midi_tmask_t got;
+    while ((got = MIDI_transport_register(t)) != want && got != 0 && n < 16) {
+        MIDI_transport_unregister(got);
+        pad[n].ops = t->ops;
+        pad[n].ctx = (void *)(intptr_t)(1000 + n);
+        padded[n] = MIDI_transport_register(&pad[n]);
+        n++;
+    }
+    while (n > 0) MIDI_transport_unregister(padded[--n]);
+    return got;
+}
+
 /* Fake filter queue */
 #define SINK_CAP 4
 static midi_filter_event_t g_sunk[SINK_CAP];
@@ -62,11 +81,9 @@ int main(void)
     }
 
     printf("registry\n");
-    EXPECT_EQ(MIDI_transport_register_at(0x01, &g_t[0]), 0);   /* USB host */
-    EXPECT_EQ(MIDI_transport_register_at(0x02, &g_t[1]), 0);   /* UART */
-    EXPECT_EQ(MIDI_transport_register_at(0x04, &g_t[2]), 0);   /* USB device */
-    EXPECT_EQ(MIDI_transport_register_at(0x01, &g_t[3]), -1);  /* taken */
-    EXPECT_EQ(MIDI_transport_register_at(0x03, &g_t[3]), -1);  /* not one bit */
+    EXPECT_EQ(MIDI_transport_register(&g_t[0]), 0x01);         /* no bit is reserved: */
+    EXPECT_EQ(MIDI_transport_register(&g_t[1]), 0x02);         /* each the next free one */
+    EXPECT_EQ(MIDI_transport_register(&g_t[2]), 0x04);
     EXPECT_EQ(MIDI_transport_register(&g_t[3]), 0x08);         /* e.g. AMY */
     EXPECT_EQ(MIDI_transport_register(&g_t[3]), 0x08);         /* idempotent */
     EXPECT_EQ(MIDI_transport_register(&g_t[4]), 0x10);
@@ -154,18 +171,18 @@ int main(void)
     EXPECT_EQ(MIDI_route_add(0x01, 0x04, 0), 0);      /* merging still works */
     MIDI_route_clear();
 
-    printf("route: pushed sources\n");
-    EXPECT_EQ(MIDI_route_sources(), MIDI_ROUTE_INPUT_SOURCES);
+    printf("route: declared sources (none is built in)\n");
+    EXPECT_EQ(MIDI_route_sources(), 0);
     MIDI_route_set_source(0x10, true);
     MIDI_route_set_source(0x18, true);                /* not one bit: ignored */
-    EXPECT_EQ(MIDI_route_sources(), 0x17);
+    EXPECT_EQ(MIDI_route_sources(), 0x10);
     EXPECT_EQ(MIDI_route_add(0x10, 0x08, MIDI_ROUTE_ALL_CHANNELS), 0);
     EXPECT_EQ(MIDI_route_add(0x10, 0x02, 9), 0);
     EXPECT_EQ(MIDI_route_targets(0x10, 0x9, 0x90), 0x08);
     EXPECT_EQ(MIDI_route_targets(0x10, 0x9, 0x99), 0x0A);
     EXPECT_EQ(MIDI_route_targets(0x01, 0x9, 0x99), 0);
     MIDI_route_set_source(0x10, false);
-    EXPECT_EQ(MIDI_route_sources(), MIDI_ROUTE_INPUT_SOURCES);
+    EXPECT_EQ(MIDI_route_sources(), 0);
     MIDI_route_clear();                               /* releases the notes targeted above */
     reset_hits();
 
@@ -335,7 +352,7 @@ int main(void)
     printf("virtual port\n");
     {
         /* Registered, so a send to its transport would show in g_hits[5] */
-        EXPECT_EQ(MIDI_transport_register_at(0x20, &g_t[5]), 0);
+        EXPECT_EQ(register_as(0x20, &g_t[5]), 0x20);
         reset_hits(); g_sunk_n = 0;
         MIDI_route_set_filter_sink(fake_sink);
         MIDI_route_set_virtual(0x20);
@@ -403,7 +420,7 @@ int main(void)
         /* Into the virtual port: to its listeners, not out of it */
         g_sunk_n = 0;
         MIDI_route_set_filter_sink(fake_sink);
-        EXPECT_EQ(MIDI_transport_register_at(0x20, &g_t[5]), 0);
+        EXPECT_EQ(register_as(0x20, &g_t[5]), 0x20);
         MIDI_route_set_virtual(0x20);
         EXPECT_EQ(MIDI_route_add(0x01, 0x20, MIDI_ROUTE_ALL_CHANNELS), 0);
         MIDI_route_packet(0x01, 0x9, 0x90, 60, 100);

@@ -124,43 +124,31 @@ typedef struct {
                                 Consumer owns the buffer and must free() after use. */
 } midi_event_t;
 
-/* Initialize input task */
-int MIDI_Input_init(void);
-
-/* Deinitialize input task */
+/*
+ * Input task
+ *
+ * Reads the transports registered as input sources (picoruby-midi_transport:
+ * MIDI_TRANSPORT_F_PACKET_SOURCE / _BYTE_SOURCE) while they are connected and
+ * a route, filter or watch starts from them, and forwards what they send
+ * along the routes. It hears of them through the registry's events (a
+ * transport never calls it); ports/esp32/midi.c.
+ */
+int  MIDI_Input_init(void);
 void MIDI_Input_deinit(void);
 
-/* Start background processing task */
+/* Start the input task, if there is something to read. -1 otherwise. */
 int MIDI_Input_start(void);
 
-/* Whether parsed events go to the queues MIDI::Input pops from. The
- * bindings turn it on in MIDI::Input._start_task and off in _stop_task;
- * without a reader (routes only) events are not queued. */
-void MIDI_Input_set_queueing(bool on);
-
 /* Start the input task for MIDI.route. Like MIDI_Input_start(), but also
- * marks the task as wanted when no source is connected yet, so the USB host
- * driver starts it once a device appears. */
+ * marks the task as wanted when nothing is connected yet, so it starts once
+ * a source reports CONNECTED. */
 int MIDI_Input_start_routing(void);
 
 /* Make sure something reads route source `src_bit` (what MIDI.route does from
- * Ruby, for C callers such as the MIDI Devices screen): starts the UART's
- * input when it is up but not reading, then the input task. Other sources
- * push their packets themselves. Returns MIDI_Input_start_routing()'s result,
- * or 0. */
+ * Ruby, for C callers such as the MIDI Devices screen): has the transport
+ * start receiving (its start_input op, if any), then starts the input task.
+ * 0 for a transport that is no input source. */
 int MIDI_route_start_source(midi_tmask_t src_bit);
-
-/* Have the input task read transport `bit` like the USB host (0x01): its
- * read_bytes gives 4-byte USB-MIDI packets, forwarded along the routes from
- * it. Also declares it a route source. Read only while it is connected and a
- * route, filter or watch starts from it (else its packets stay in its buffer).
- * For transports beyond the built-ins, e.g. a second device on a USB hub. */
-void MIDI_Input_add_packet_source(midi_tmask_t bit);
-
-/* Measure the external clock (BPM, MIDI_Input_get_external_bpm_from) of
- * packet source `bit` too, like the built-ins. A few sources at most (the
- * rest are ignored). Measured only while the input task reads it. */
-void MIDI_Input_track_clock(midi_tmask_t bit);
 
 /* Have the input task make a pass now instead of at its next poll (any
  * task or esp_timer callback; not from an ISR). A transport asks for it
@@ -173,50 +161,16 @@ void MIDI_Input_kick(void);
 void MIDI_Input_poll(void);
 #endif
 
-/* Stop background processing task */
+/* Stop the input task (it goes on while routes need it) */
 void MIDI_Input_stop(void);
-
-/* Check if input task is running */
 bool MIDI_Input_is_running(void);
-
-/* Check if input task was ever started (for auto-restart on reconnect) */
+/* Whether the task was ever wanted (to start it again on a connect) */
 bool MIDI_Input_was_started(void);
 
-/* Get number of events available (from USB queue) */
-int MIDI_Input_events_available(void);
-
-/* Get number of events available from specific source */
-int MIDI_Input_events_available_usb(void);
-int MIDI_Input_events_available_sam(void);
-
-/* Pop event from queue (returns false if empty) - legacy, uses USB queue */
-bool MIDI_Input_pop_event(midi_event_t *event);
-
-/* Pop event from specific source queue */
-bool MIDI_Input_pop_event_usb(midi_event_t *event);
-bool MIDI_Input_pop_event_sam(midi_event_t *event);
-
-/* Get external BPM calculated from incoming MIDI clock (USB-MIDI) */
-float MIDI_Input_get_external_bpm_usb(void);
-
-/* Get external BPM calculated from incoming MIDI clock (SAM2695/MIDI-DIN) */
-float MIDI_Input_get_external_bpm_sam(void);
-
-/* Get external BPM calculated from incoming MIDI clock (legacy - returns USB BPM) */
-float MIDI_Input_get_external_bpm(void);
-
-/* Reset external clock tracking for USB-MIDI */
-void MIDI_Input_reset_external_clock_usb(void);
-
-/* Reset external clock tracking for SAM2695 */
-void MIDI_Input_reset_external_clock_sam(void);
-
-/* Reset external clock tracking (legacy - resets both) */
-void MIDI_Input_reset_external_clock(void);
-
-/* External BPM of the route source `src_bit` (USB host 0x01, UART 0x02, USB
- * device 0x04; 0.0 for any other source or until enough clocks arrived).
- * Tracked by the input task while it reads that source. */
+/* External BPM of the input source `src_bit`, if it was registered with
+ * MIDI_TRANSPORT_F_TRACK_CLOCK or as a byte source (0.0 for any other, or
+ * until enough clocks arrived). Tracked by the input task while it reads
+ * that source. */
 float MIDI_Input_get_external_bpm_from(midi_tmask_t src_bit);
 void MIDI_Input_reset_external_clock_from(midi_tmask_t src_bit);
 
@@ -248,20 +202,6 @@ void MIDI_Filter_flush(void);
  * Designed for simultaneous multi-note triggering (e.g., multi-touch pads).
  */
 
-/* Transport type bitmask.
- * NOTE: Ruby-side transport_id doubles as this mask, so each transport
- * must own a distinct bit. These three are the built-ins with their
- * historical values, reserved in the transport registry (see
- * midi_transport.h of picoruby-midi_transport); other transport gems take bits from
- * MIDI_TRANSPORT_FIRST_DYNAMIC_BIT up with MIDI_transport_register().
- * MIDI_TRANSPORT_ALL deliberately covers only the physical outputs
- * (legacy fallback for unknown transports); the USB device transport and
- * registered transports are always addressed explicitly. */
-#define MIDI_TRANSPORT_USB         MIDI_TRANSPORT_BIT_USB_HOST    /* USB-MIDI host (USB-A) */
-#define MIDI_TRANSPORT_SAM2695     MIDI_TRANSPORT_BIT_UART        /* UART / SAM2695 synth */
-#define MIDI_TRANSPORT_ALL         0x03
-#define MIDI_TRANSPORT_USB_DEVICE  MIDI_TRANSPORT_BIT_USB_DEVICE  /* USB-MIDI device (USB-C, Tab5) */
-
 /* Maximum number of scheduled notes */
 #define MIDI_MAX_SCHEDULED_NOTES 32
 
@@ -273,7 +213,7 @@ void MIDI_Note_scheduler_deinit(void);
 
 /* Trigger a note (sends note_on immediately, schedules note_off after duration)
  *
- * @param transport_mask  Which transports to send to (MIDI_TRANSPORT_*)
+ * @param transport_mask  Which transports to send to (their registry bits)
  * @param channel         MIDI channel (0-15)
  * @param note            Note number (0-127)
  * @param velocity        Velocity (0-127)

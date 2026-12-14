@@ -259,7 +259,7 @@ void MIDI_route_set_source(midi_tmask_t bit, bool on)
 
 midi_tmask_t MIDI_route_sources(void)
 {
-    return (midi_tmask_t)(MIDI_ROUTE_INPUT_SOURCES | g_extra_sources);
+    return g_extra_sources;
 }
 
 /* --- Filters --------------------------------------------------------- */

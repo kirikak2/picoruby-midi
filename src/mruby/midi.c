@@ -108,26 +108,6 @@ mrb_midi_clock_us_to_next(mrb_state *mrb, mrb_value self)
     return mrb_fixnum_value((mrb_int)MIDI_Clock_us_to_next());
 }
 
-/* ========================================================================
- * MIDI::Input - task control + queue accessors
- * ======================================================================== */
-
-static mrb_value
-mrb_midi_input_start_task(mrb_state *mrb, mrb_value self)
-{
-    MIDI_Input_set_queueing(true);
-    int ret = MIDI_Input_start();
-    return mrb_fixnum_value(ret);
-}
-
-static mrb_value
-mrb_midi_input_stop_task(mrb_state *mrb, mrb_value self)
-{
-    MIDI_Input_set_queueing(false);
-    MIDI_Input_stop();
-    return mrb_nil_value();
-}
-
 /* MIDI._route_add(src_bit, dst_mask, channel) -> 0 / -1 */
 static mrb_value
 mrb_midi_route_add(mrb_state *mrb, mrb_value self)
@@ -373,73 +353,6 @@ mrb_midi_reset_external_clock_from(mrb_state *mrb, mrb_value self)
     return mrb_nil_value();
 }
 
-static mrb_value
-mrb_midi_input_task_running(mrb_state *mrb, mrb_value self)
-{
-    return mrb_bool_value(MIDI_Input_is_running());
-}
-
-static mrb_value
-mrb_midi_input_events_available(mrb_state *mrb, mrb_value self)
-{
-    return mrb_fixnum_value(MIDI_Input_events_available());
-}
-
-static mrb_value
-mrb_midi_input_events_available_usb(mrb_state *mrb, mrb_value self)
-{
-    return mrb_fixnum_value(MIDI_Input_events_available_usb());
-}
-
-static mrb_value
-mrb_midi_input_events_available_sam(mrb_state *mrb, mrb_value self)
-{
-    return mrb_fixnum_value(MIDI_Input_events_available_sam());
-}
-
-/* ========================================================================
- * MIDI::Input - external clock BPM tracking
- * ======================================================================== */
-
-static mrb_value
-mrb_midi_input_external_bpm(mrb_state *mrb, mrb_value self)
-{
-    return mrb_float_value(mrb, (mrb_float)MIDI_Input_get_external_bpm());
-}
-
-static mrb_value
-mrb_midi_input_external_bpm_usb(mrb_state *mrb, mrb_value self)
-{
-    return mrb_float_value(mrb, (mrb_float)MIDI_Input_get_external_bpm_usb());
-}
-
-static mrb_value
-mrb_midi_input_external_bpm_sam(mrb_state *mrb, mrb_value self)
-{
-    return mrb_float_value(mrb, (mrb_float)MIDI_Input_get_external_bpm_sam());
-}
-
-static mrb_value
-mrb_midi_input_reset_external_clock(mrb_state *mrb, mrb_value self)
-{
-    MIDI_Input_reset_external_clock();
-    return mrb_nil_value();
-}
-
-static mrb_value
-mrb_midi_input_reset_external_clock_usb(mrb_state *mrb, mrb_value self)
-{
-    MIDI_Input_reset_external_clock_usb();
-    return mrb_nil_value();
-}
-
-static mrb_value
-mrb_midi_input_reset_external_clock_sam(mrb_state *mrb, mrb_value self)
-{
-    MIDI_Input_reset_external_clock_sam();
-    return mrb_nil_value();
-}
-
 /* ========================================================================
  * MIDI module-level: note scheduler / batch trigger
  * ======================================================================== */
@@ -524,137 +437,6 @@ mrb_midi_send_batch(mrb_state *mrb, mrb_value self)
 
     return mrb_fixnum_value(sent);
 }
-
-/* ========================================================================
- * MIDI::Input - event pop helpers
- * ======================================================================== */
-
-/* Convert a midi_event_t into the Hash shape Ruby code expects. Mirrors
- * mrubyc/midi.c's midi_event_to_hash; consumer of event->sysex_data
- * frees it. */
-static mrb_value
-midi_event_to_hash(mrb_state *mrb, midi_event_t *event)
-{
-    const char *type_str;
-    switch (event->type) {
-        case MIDI_EVENT_NOTE_ON:          type_str = "note_on"; break;
-        case MIDI_EVENT_NOTE_OFF:         type_str = "note_off"; break;
-        case MIDI_EVENT_CONTROL_CHANGE:   type_str = "control_change"; break;
-        case MIDI_EVENT_PROGRAM_CHANGE:   type_str = "program_change"; break;
-        case MIDI_EVENT_PITCH_BEND:       type_str = "pitch_bend"; break;
-        case MIDI_EVENT_POLY_AFTERTOUCH:  type_str = "poly_aftertouch"; break;
-        case MIDI_EVENT_CHANNEL_PRESSURE: type_str = "channel_pressure"; break;
-        case MIDI_EVENT_CLOCK:            type_str = "clock"; break;
-        case MIDI_EVENT_START:            type_str = "start"; break;
-        case MIDI_EVENT_STOP:             type_str = "stop"; break;
-        case MIDI_EVENT_CONTINUE:         type_str = "continue"; break;
-        case MIDI_EVENT_ACTIVE_SENSING:   type_str = "active_sensing"; break;
-        case MIDI_EVENT_SYSTEM_RESET:     type_str = "system_reset"; break;
-        case MIDI_EVENT_SYSEX:            type_str = "sysex"; break;
-        default:                          type_str = "unknown"; break;
-    }
-
-    const char *source_str;
-    switch (event->source) {
-        case MIDI_SOURCE_USB:     source_str = "usb"; break;
-        case MIDI_SOURCE_SAM2695: source_str = "sam2695"; break;
-        default:                  source_str = "unknown"; break;
-    }
-
-    mrb_value hash = mrb_hash_new_capa(mrb, 6);
-    mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "type")),
-                 mrb_symbol_value(mrb_intern_cstr(mrb, type_str)));
-    mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "source")),
-                 mrb_symbol_value(mrb_intern_cstr(mrb, source_str)));
-    mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "channel")),
-                 mrb_fixnum_value(event->channel));
-
-    switch (event->type) {
-        case MIDI_EVENT_NOTE_ON:
-        case MIDI_EVENT_NOTE_OFF:
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "note")),
-                         mrb_fixnum_value(event->data1));
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "velocity")),
-                         mrb_fixnum_value(event->data2));
-            break;
-        case MIDI_EVENT_CONTROL_CHANGE:
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "cc")),
-                         mrb_fixnum_value(event->data1));
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "value")),
-                         mrb_fixnum_value(event->data2));
-            break;
-        case MIDI_EVENT_PROGRAM_CHANGE:
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "program")),
-                         mrb_fixnum_value(event->data1));
-            break;
-        case MIDI_EVENT_PITCH_BEND:
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "value")),
-                         mrb_fixnum_value(event->value));
-            break;
-        case MIDI_EVENT_POLY_AFTERTOUCH:
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "note")),
-                         mrb_fixnum_value(event->data1));
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "pressure")),
-                         mrb_fixnum_value(event->data2));
-            break;
-        case MIDI_EVENT_CHANNEL_PRESSURE:
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "pressure")),
-                         mrb_fixnum_value(event->data1));
-            break;
-        case MIDI_EVENT_SYSEX: {
-            mrb_int len = (mrb_int)event->sysex_len;
-            mrb_value arr = mrb_ary_new_capa(mrb, len);
-            if (event->sysex_data) {
-                for (mrb_int i = 0; i < len; i++) {
-                    mrb_ary_set(mrb, arr, i, mrb_fixnum_value(event->sysex_data[i]));
-                }
-                free(event->sysex_data);
-                event->sysex_data = NULL;
-            }
-            mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "data")), arr);
-            if (event->value) {
-                mrb_hash_set(mrb, hash, mrb_symbol_value(mrb_intern_lit(mrb, "truncated")),
-                             mrb_true_value());
-            }
-            break;
-        }
-        default:
-            break;
-    }
-
-    return hash;
-}
-
-static mrb_value
-mrb_midi_input_pop_event(mrb_state *mrb, mrb_value self)
-{
-    midi_event_t event;
-    if (!MIDI_Input_pop_event(&event)) {
-        return mrb_nil_value();
-    }
-    return midi_event_to_hash(mrb, &event);
-}
-
-static mrb_value
-mrb_midi_input_pop_event_usb(mrb_state *mrb, mrb_value self)
-{
-    midi_event_t event;
-    if (!MIDI_Input_pop_event_usb(&event)) {
-        return mrb_nil_value();
-    }
-    return midi_event_to_hash(mrb, &event);
-}
-
-static mrb_value
-mrb_midi_input_pop_event_sam(mrb_state *mrb, mrb_value self)
-{
-    midi_event_t event;
-    if (!MIDI_Input_pop_event_sam(&event)) {
-        return mrb_nil_value();
-    }
-    return midi_event_to_hash(mrb, &event);
-}
-
 /* ========================================================================
  * Gem init / final
  * ======================================================================== */
@@ -664,7 +446,6 @@ mrb_picoruby_midi_gem_init(mrb_state *mrb)
 {
     struct RClass *module_MIDI;
     struct RClass *class_Clock;
-    struct RClass *class_Input;
 
     if (!mrb_class_defined_id(mrb, MRB_SYM(MIDI))) {
         module_MIDI = mrb_define_module_id(mrb, MRB_SYM(MIDI));
@@ -755,40 +536,6 @@ mrb_picoruby_midi_gem_init(mrb_state *mrb)
                                mrb_midi_clock_count, MRB_ARGS_NONE());
     mrb_define_class_method_id(mrb, class_Clock, MRB_SYM(_us_to_next),
                                mrb_midi_clock_us_to_next, MRB_ARGS_NONE());
-
-    /* MIDI::Input */
-    class_Input = mrb_define_class_under_id(mrb, module_MIDI, MRB_SYM(Input),
-                                            mrb->object_class);
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_start_task),
-                         mrb_midi_input_start_task, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_stop_task),
-                         mrb_midi_input_stop_task, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM_Q(_task_running),
-                         mrb_midi_input_task_running, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_events_available),
-                         mrb_midi_input_events_available, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_events_available_usb),
-                         mrb_midi_input_events_available_usb, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_events_available_sam),
-                         mrb_midi_input_events_available_sam, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_pop_event),
-                         mrb_midi_input_pop_event, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_pop_event_usb),
-                         mrb_midi_input_pop_event_usb, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_pop_event_sam),
-                         mrb_midi_input_pop_event_sam, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_external_bpm),
-                         mrb_midi_input_external_bpm, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_external_bpm_usb),
-                         mrb_midi_input_external_bpm_usb, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_external_bpm_sam),
-                         mrb_midi_input_external_bpm_sam, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_reset_external_clock),
-                         mrb_midi_input_reset_external_clock, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_reset_external_clock_usb),
-                         mrb_midi_input_reset_external_clock_usb, MRB_ARGS_NONE());
-    mrb_define_method_id(mrb, class_Input, MRB_SYM(_reset_external_clock_sam),
-                         mrb_midi_input_reset_external_clock_sam, MRB_ARGS_NONE());
 }
 
 void

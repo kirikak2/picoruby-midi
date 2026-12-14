@@ -18,9 +18,12 @@
 #include "../../include/midi_clock_gen.h"
 #include "midi_transport.h"   /* picoruby-midi_transport */
 #include "../../include/midi_route.h"
-#include "../../../picoruby-usb_midi_host/include/usb_midi_host.h"
-#include "../../../picoruby-usb_midi_device/include/usb_midi_device.h"
-#include "../../../picoruby-uart_midi/include/uart_midi.h"
+
+/* System realtime status bytes the clock sends */
+#define MIDI_STATUS_TIMING_CLOCK 0xF8
+#define MIDI_STATUS_START        0xFA
+#define MIDI_STATUS_CONTINUE     0xFB
+#define MIDI_STATUS_STOP         0xFC
 
 /* Application-supplied cooperative-stop check. Defaults to NULL, meaning
  * "never stop on app request". The host application registers it via
@@ -38,154 +41,6 @@ static inline bool midi_stop_requested(void)
 }
 
 static const char *TAG = "MIDI_CLOCK";
-
-/* ========================================
- * Transport instances - wrap the existing per-gem APIs in the
- * picoruby-midi Transport interface. Static instances live here so the
- * port can route by transport_mask without picoruby-midi reaching back
- * into transport-specific symbols. Phase 5 of the standardization plan
- * will move ownership of these into each transport gem.
- * ======================================== */
-
-static int usb_tx_send_packet(void *ctx, uint8_t cable, uint8_t cin,
-                              uint8_t b1, uint8_t b2, uint8_t b3)
-{
-    (void)ctx;
-    return USB_MIDI_HOST_send_packet(cable, cin, b1, b2, b3);
-}
-
-static int usb_tx_read_bytes(void *ctx, uint8_t *buf, size_t maxlen)
-{
-    (void)ctx;
-    return USB_MIDI_HOST_read_packet(buf, maxlen);
-}
-
-static int usb_tx_bytes_available(void *ctx)
-{
-    (void)ctx;
-    return USB_MIDI_HOST_bytes_available();
-}
-
-static bool usb_tx_is_connected(void *ctx)
-{
-    (void)ctx;
-    return USB_MIDI_HOST_get_status() == USB_MIDI_HOST_CONNECTED;
-}
-
-static const midi_transport_ops_t g_usb_tx_ops = {
-    .send_packet     = usb_tx_send_packet,
-    .read_bytes      = usb_tx_read_bytes,
-    .bytes_available = usb_tx_bytes_available,
-    .is_connected    = usb_tx_is_connected,
-    .transport_id    = MIDI_TRANSPORT_ID_USB,
-};
-
-/* Const so the transport struct lands in .rodata rather than .data and
- * does not perturb the internal-DRAM .bss layout (see CLAUDE.md). */
-static const midi_transport_t g_usb_transport = {
-    .ops = &g_usb_tx_ops,
-    .ctx = NULL,
-};
-
-static int sam_tx_send_packet(void *ctx, uint8_t cable, uint8_t cin,
-                              uint8_t b1, uint8_t b2, uint8_t b3)
-{
-    (void)ctx;
-    return UART_MIDI_send_packet(cable, cin, b1, b2, b3);
-}
-
-static int sam_tx_read_bytes(void *ctx, uint8_t *buf, size_t maxlen)
-{
-    (void)ctx;
-    return UART_MIDI_read_bytes(buf, maxlen);
-}
-
-static int sam_tx_bytes_available(void *ctx)
-{
-    (void)ctx;
-    return UART_MIDI_bytes_available();
-}
-
-/* Up once the UART driver is installed: sending works from then on, and the
- * input task reads received bytes straight from the driver's RX buffer.
- * (This used to be UART_MIDI_Input_is_running(), so a UART only sending --
- * a synth on its TX -- read as disconnected, and MIDI_route_start_source()
- * never started reading one that was not reading yet.) */
-static bool sam_tx_is_connected(void *ctx)
-{
-    (void)ctx;
-    return UART_MIDI_get_status() == UART_MIDI_READY;
-}
-
-static const midi_transport_ops_t g_sam_tx_ops = {
-    .send_packet     = sam_tx_send_packet,
-    .read_bytes      = sam_tx_read_bytes,
-    .bytes_available = sam_tx_bytes_available,
-    .is_connected    = sam_tx_is_connected,
-    .transport_id    = MIDI_TRANSPORT_ID_SERIAL,
-};
-
-/* Const for the same reason as g_usb_transport. */
-static const midi_transport_t g_sam_transport = {
-    .ops = &g_sam_tx_ops,
-    .ctx = NULL,
-};
-
-/* USB-MIDI *device* transport (Tab5 USB-C, ESP32 appears as a MIDI
- * device to a host PC). On boards without CONFIG_USB_MIDI_BOARD_
- * M5STACK_TAB5 the USB_MIDI_DEVICE_* functions are link-time stubs
- * that report disconnected and fail sends, so this is safe everywhere. */
-static int usbdev_tx_send_packet(void *ctx, uint8_t cable, uint8_t cin,
-                                 uint8_t b1, uint8_t b2, uint8_t b3)
-{
-    (void)ctx;
-    return USB_MIDI_DEVICE_send_packet(cable, cin, b1, b2, b3);
-}
-
-static int usbdev_tx_read_bytes(void *ctx, uint8_t *buf, size_t maxlen)
-{
-    (void)ctx;
-    return USB_MIDI_DEVICE_read_packet(buf, maxlen);
-}
-
-static int usbdev_tx_bytes_available(void *ctx)
-{
-    (void)ctx;
-    return USB_MIDI_DEVICE_bytes_available();
-}
-
-static bool usbdev_tx_is_connected(void *ctx)
-{
-    (void)ctx;
-    return USB_MIDI_DEVICE_connected();
-}
-
-static const midi_transport_ops_t g_usbdev_tx_ops = {
-    .send_packet     = usbdev_tx_send_packet,
-    .read_bytes      = usbdev_tx_read_bytes,
-    .bytes_available = usbdev_tx_bytes_available,
-    .is_connected    = usbdev_tx_is_connected,
-    .transport_id    = MIDI_TRANSPORT_ID_USB,
-};
-
-/* Const for the same reason as g_usb_transport. */
-static const midi_transport_t g_usbdev_transport = {
-    .ops = &g_usbdev_tx_ops,
-    .ctx = NULL,
-};
-
-/* Put the three built-in transports into the registry under their
- * historical mask bits, before app_main and before any other transport
- * gem registers itself. Routing by mask (the note scheduler below,
- * application cleanup) then goes through MIDI_transport_send() and no
- * longer names a transport. */
-__attribute__((constructor))
-static void register_builtin_transports(void)
-{
-    MIDI_transport_register_at(MIDI_TRANSPORT_USB,        &g_usb_transport);
-    MIDI_transport_register_at(MIDI_TRANSPORT_SAM2695,    &g_sam_transport);
-    MIDI_transport_register_at(MIDI_TRANSPORT_USB_DEVICE, &g_usbdev_transport);
-}
 
 /* ========================================
  * The MIDI clock (one per process)
@@ -235,7 +90,7 @@ static const midi_transport_ops_t g_clock_tx_ops = {
     .transport_id    = MIDI_TRANSPORT_ID_NONE,
 };
 
-/* Const for the same reason as g_usb_transport. */
+/* Const: in .rodata, off the internal-DRAM .bss (see CLAUDE.md). */
 static const midi_transport_t g_clock_transport = {
     .ops = &g_clock_tx_ops,
     .ctx = NULL,
@@ -254,8 +109,8 @@ static void clock_send(uint8_t status)
 {
     midi_tmask_t bit = g_clock_bit;
     if (!bit) return;
-    midi_tmask_t dst = MIDI_route_targets(bit, USB_MIDI_HOST_CIN_SINGLE_BYTE, status);
-    MIDI_route_dispatch(bit, dst, USB_MIDI_HOST_CIN_SINGLE_BYTE, status, 0, 0);
+    midi_tmask_t dst = MIDI_route_targets(bit, 0x0F, status);
+    MIDI_route_dispatch(bit, dst, 0x0F, status, 0, 0);
 }
 
 /* esp_timer task */
@@ -431,17 +286,14 @@ void MIDI_Clock_set_callback(midi_clock_callback_t callback)
 
 static const char *INPUT_TAG = "MIDI_INPUT";
 
-/* Event queues - separate queues for USB and SAM2695 */
-#define MIDI_EVENT_QUEUE_SIZE 256
-static QueueHandle_t g_usb_event_queue = NULL;
-static QueueHandle_t g_sam_event_queue = NULL;
-
-/* The input task feeds two consumers: the event queues that MIDI::Input
- * pops from Ruby, and the routes (MIDI.route) it forwards to in C. It runs
- * while either wants it. Events are only queued while a MIDI::Input is
- * reading (set by the bindings); with routes alone nobody would drain the
- * queues. */
-static volatile bool g_queue_events = false;
+/* The input task reads the transports registered as input sources
+ * (MIDI_TRANSPORT_F_PACKET_SOURCE: 4-byte USB-MIDI packets;
+ * MIDI_TRANSPORT_F_BYTE_SOURCE: a MIDI byte stream, parsed back into packets
+ * here) while they are connected and a route, filter or watch starts from
+ * them, and forwards what they send along the routes. No transport is known
+ * by name: they register themselves (picoruby-midi_transport) and report
+ * what happens to them there (transport_listener below). Ruby hears them
+ * through the filters (MIDI.on); MIDI::Input is a layer over that. */
 
 /* Above the PicoRuby VM task (3) on the same core, so routed MIDI is not
  * held up while a script computes. The task sleeps at least one tick every
@@ -464,19 +316,42 @@ static TaskHandle_t g_input_task = NULL;
  * again with the sources). */
 static SemaphoreHandle_t g_input_wake = NULL;
 static volatile bool g_input_running = false;
-static volatile bool g_input_was_started = false;  /* Track if input was ever started (for auto-restart) */
+static volatile bool g_input_was_started = false;  /* Wanted (for the restart on a connect) */
 
-/* Per-source MIDI parsers (allocated in MIDI_Input_init).
- * The parser layer is OS-free and lives in src/midi_parser.c.
- */
-static midi_parser_t *g_usb_parser = NULL;
-static midi_parser_t *g_sam_parser = NULL;
-/* Only for the external clock of what the PC sends (the USB device is read
- * for routes and filters, never queued for MIDI::Input). */
-static midi_parser_t *g_usbdev_parser = NULL;
+/* A parser per transport bit, for a byte source (its stream back into
+ * packets) and for one whose clock is tracked (external BPM). Allocated when
+ * the transport registers; the parser layer is OS-free (src/midi_parser.c). */
+static midi_parser_t *volatile g_parsers[MIDI_TRANSPORT_REGISTRY_SIZE];
 
-/* A parsed event back as a USB-MIDI packet, for routing what arrived as
- * raw UART bytes. Returns false for what is not forwarded (SysEx). */
+static int input_bit_index(midi_tmask_t bit)
+{
+    if (bit == 0 || (bit & (bit - 1)) != 0) return -1;
+    int i = 0;
+    while ((bit >>= 1) != 0) i++;
+    return i < MIDI_TRANSPORT_REGISTRY_SIZE ? i : -1;
+}
+
+static midi_parser_t *parser_for(midi_tmask_t bit)
+{
+    int i = input_bit_index(bit);
+    return i < 0 ? NULL : g_parsers[i];
+}
+
+static void reset_parsers(void)
+{
+    for (int i = 0; i < MIDI_TRANSPORT_REGISTRY_SIZE; i++) {
+        if (g_parsers[i]) midi_parser_reset(g_parsers[i]);
+    }
+}
+
+void MIDI_Input_kick(void)
+{
+    SemaphoreHandle_t w = g_input_wake;
+    if (w && g_input_running) xSemaphoreGive(w);
+}
+
+/* A parsed event back as a USB-MIDI packet, for routing what arrived as a
+ * byte stream. Returns false for what is not forwarded (SysEx). */
 static bool event_to_packet(const midi_event_t *e, uint8_t *cin,
                             uint8_t *b1, uint8_t *b2, uint8_t *b3)
 {
@@ -507,94 +382,15 @@ static bool event_to_packet(const midi_event_t *e, uint8_t *cin,
     }
 }
 
-/* Hand a parsed event to MIDI::Input's queue, if one is reading, else
- * free it. */
-static void queue_event(QueueHandle_t q, midi_event_t *event, const char *name)
-{
-    if (g_queue_events && xQueueSend(q, event, 0) == pdTRUE) {
-        return;
-    }
-    if (g_queue_events) {
-        ESP_LOGW(INPUT_TAG, "%s event queue full, dropping event", name);
-    }
-    if (event->sysex_data) {
-        free(event->sysex_data);
-        event->sysex_data = NULL;
-    }
-}
-
-/* The USB-MIDI device (what the PC sends) is read only for routing, and only
- * while a route starts from it: otherwise its packets stay in the device's
- * ring buffer for USB_MIDI_DEVICE#read_available. Not tied to enumeration,
- * so a route set before the PC opens the port works once it does. */
-static inline bool usbdev_input_wanted(void)
-{
-    return MIDI_route_from(MIDI_TRANSPORT_USB_DEVICE);
-}
-
-/* The UART is read when MIDI::Input started its input (as before), or when a
- * route or filter starts from it. Otherwise received bytes stay in the
- * driver's buffer for UART_MIDI#read_available. */
-static inline bool sam_input_wanted(void)
-{
-    return g_sam_transport.ops->is_connected(g_sam_transport.ctx)
-        && (UART_MIDI_Input_is_running() || MIDI_route_from(MIDI_TRANSPORT_SAM2695));
-}
-
-/* Further transports read like the USB host (MIDI_Input_add_packet_source):
- * e.g. the second and later devices on a USB hub. Read only while connected
- * and routed from, like the USB device. */
-static volatile midi_tmask_t g_packet_sources = 0;
-
-void MIDI_Input_add_packet_source(midi_tmask_t bit)
-{
-    if (bit == 0 || (bit & (bit - 1)) != 0) return;
-    g_packet_sources = g_packet_sources | bit;
-    MIDI_route_set_source(bit, true);
-}
-
-/* External clock tracking (BPM) for packet sources: a parser per source
- * asked for (MIDI_Input_track_clock), fed by the input task. */
-#define MIDI_CLOCK_TRACKED_MAX 4
-static struct {
-    volatile midi_tmask_t bit;
-    midi_parser_t *parser;
-} g_tracked[MIDI_CLOCK_TRACKED_MAX];
-
-void MIDI_Input_kick(void)
-{
-    SemaphoreHandle_t w = g_input_wake;
-    if (w && g_input_running) xSemaphoreGive(w);
-}
-
-void MIDI_Input_track_clock(midi_tmask_t bit)
-{
-    if (bit == 0 || (bit & (bit - 1)) != 0) return;
-    for (int i = 0; i < MIDI_CLOCK_TRACKED_MAX; i++) {
-        if (g_tracked[i].bit == bit) return;
-    }
-    for (int i = 0; i < MIDI_CLOCK_TRACKED_MAX; i++) {
-        if (g_tracked[i].bit == 0) {
-            g_tracked[i].parser = midi_parser_new(MIDI_SOURCE_USB);
-            if (g_tracked[i].parser) g_tracked[i].bit = bit;
-            return;
-        }
-    }
-}
-
-static midi_parser_t *tracked_parser(midi_tmask_t bit)
-{
-    for (int i = 0; i < MIDI_CLOCK_TRACKED_MAX; i++) {
-        if (g_tracked[i].bit == bit) return g_tracked[i].parser;
-    }
-    return NULL;
-}
-
-static midi_tmask_t packet_sources_wanted(void)
+/* The sources to read now: registered as input sources, connected, and
+ * something (a route, filter or watch) starts from them. Otherwise what they
+ * receive stays in their own buffer (for read_available, getevent ...). */
+static midi_tmask_t sources_wanted(void)
 {
     midi_tmask_t want = 0;
-    midi_tmask_t sources = g_packet_sources;
-    for (midi_tmask_t bit = 1; bit; bit <<= 1) {
+    midi_tmask_t sources = MIDI_transport_with_flags(MIDI_TRANSPORT_F_PACKET_SOURCE)
+                         | MIDI_transport_with_flags(MIDI_TRANSPORT_F_BYTE_SOURCE);
+    for (midi_tmask_t bit = 1; sources && bit; bit <<= 1) {
         if (!(sources & bit)) continue;
         const midi_transport_t *t = MIDI_transport_get(bit);
         if (t && t->ops && t->ops->is_connected && t->ops->read_bytes && t->ops->bytes_available
@@ -605,138 +401,66 @@ static midi_tmask_t packet_sources_wanted(void)
     return want;
 }
 
-/* One pass of the input task: reads what the sources have, forwards it
- * along the routes and queues events. False when the task should end. */
+/* A packet source: forward every packet as it arrived (SysEx included),
+ * and feed the clock parser if its clock is tracked */
+static void read_packet_source(midi_tmask_t bit, const midi_transport_t *t,
+                               uint8_t *buffer, size_t buffer_size)
+{
+    midi_parser_t *clock = parser_for(bit);
+    midi_event_t event;
+    while (t->ops->bytes_available(t->ctx) >= 4) {
+        int read_len = t->ops->read_bytes(t->ctx, buffer, buffer_size);
+        if (read_len <= 0) break;
+        for (int i = 0; i + 3 < read_len; i += 4) {
+            MIDI_route_packet(bit, buffer[i] & 0x0F, buffer[i + 1], buffer[i + 2], buffer[i + 3]);
+            if (clock && midi_parser_feed_usb(clock, buffer[i] & 0x0F,
+                                              buffer[i + 1], buffer[i + 2], buffer[i + 3],
+                                              (uint64_t)esp_timer_get_time(), &event)
+                && event.sysex_data) {
+                free(event.sysex_data);   /* parsed for the clock only */
+            }
+        }
+    }
+}
+
+/* A byte source: parse the stream (which tracks its clock too) and forward
+ * each message as a packet. SysEx is not forwarded. */
+static void read_byte_source(midi_tmask_t bit, const midi_transport_t *t,
+                             uint8_t *buffer, size_t buffer_size)
+{
+    midi_parser_t *p = parser_for(bit);
+    if (p == NULL || t->ops->bytes_available(t->ctx) <= 0) return;
+    int read_len = t->ops->read_bytes(t->ctx, buffer, buffer_size);
+    midi_event_t event;
+    for (int i = 0; i < read_len; i++) {
+        if (!midi_parser_feed_raw(p, buffer[i], (uint64_t)esp_timer_get_time(), &event)) continue;
+        uint8_t cin, b1, b2, b3;
+        if (event_to_packet(&event, &cin, &b1, &b2, &b3)) MIDI_route_packet(bit, cin, b1, b2, b3);
+        if (event.sysex_data) free(event.sysex_data);
+    }
+}
+
+/* One pass of the input task: reads what the sources have and forwards it
+ * along the routes. False when the task should end (nothing left to read). */
 static bool midi_input_pass(uint8_t *buffer, size_t buffer_size)
 {
-    midi_event_t event;
-    bool usb_midi_available = false;
-    bool sam2695_available = false;
-    bool usbdev_available = false;
-    midi_tmask_t packet_sources = 0;
-
-    /* Check if the application has requested a stop */
     if (midi_stop_requested()) {
         ESP_LOGI(INPUT_TAG, "Stop requested, exiting input task");
         return false;
     }
-
-    /* Check available input sources via the Transport interface */
-    usb_midi_available = g_usb_transport.ops->is_connected(g_usb_transport.ctx);
-    sam2695_available  = sam_input_wanted();
-    usbdev_available   = usbdev_input_wanted();
-    packet_sources     = packet_sources_wanted();
-
-    /* Exit if no input sources available */
-    if (!usb_midi_available && !sam2695_available && !usbdev_available && !packet_sources) {
+    midi_tmask_t sources = sources_wanted();
+    if (!sources) {
         ESP_LOGI(INPUT_TAG, "No input sources available, exiting input task");
         return false;
     }
-
-    /* Process USB-MIDI input */
-    if (usb_midi_available) {
-        int bytes_avail = g_usb_transport.ops->bytes_available(g_usb_transport.ctx);
-
-        while (bytes_avail >= 4) {
-            int read_len = g_usb_transport.ops->read_bytes(g_usb_transport.ctx,
-                                                           buffer, buffer_size);
-            ESP_LOGD(INPUT_TAG, "Read %d bytes from USB MIDI", read_len);
-
-            if (read_len <= 0) break;
-
-            /* Parse packets */
-            for (int i = 0; i + 3 < read_len; i += 4) {
-                uint8_t cin = buffer[i] & 0x0F;
-                uint8_t midi1 = buffer[i + 1];
-                uint8_t midi2 = buffer[i + 2];
-                uint8_t midi3 = buffer[i + 3];
-
-                ESP_LOGD(INPUT_TAG, "USB Packet[%d]: cin=0x%02X m1=0x%02X m2=0x%02X m3=0x%02X",
-                         i/4, cin, midi1, midi2, midi3);
-
-                /* Routes first, and as the packet arrived (SysEx
-                 * included): the lowest-latency path. */
-                MIDI_route_packet(MIDI_TRANSPORT_USB, cin, midi1, midi2, midi3);
-
-                if (midi_parser_feed_usb(g_usb_parser, cin, midi1, midi2, midi3,
-                                         (uint64_t)esp_timer_get_time(), &event)) {
-                    ESP_LOGD(INPUT_TAG, "USB event type=%d ch=%d d1=%d d2=%d",
-                             event.type, event.channel, event.data1, event.data2);
-                    queue_event(g_usb_event_queue, &event, "USB");
-                }
-            }
-
-            bytes_avail = g_usb_transport.ops->bytes_available(g_usb_transport.ctx);
-        }
-    }
-
-    /* Process SAM2695 input */
-    if (sam2695_available) {
-        int bytes_avail = g_sam_transport.ops->bytes_available(g_sam_transport.ctx);
-
-        if (bytes_avail > 0) {
-            int read_len = g_sam_transport.ops->read_bytes(g_sam_transport.ctx,
-                                                           buffer, buffer_size);
-            ESP_LOGD(INPUT_TAG, "Read %d bytes from SAM2695", read_len);
-
-            if (read_len > 0) {
-                /* Parse raw MIDI bytes */
-                for (int i = 0; i < read_len; i++) {
-                    ESP_LOGD(INPUT_TAG, "SAM2695 byte[%d]: 0x%02X", i, buffer[i]);
-
-                    if (midi_parser_feed_raw(g_sam_parser, buffer[i],
-                                             (uint64_t)esp_timer_get_time(), &event)) {
-                        ESP_LOGD(INPUT_TAG, "SAM2695 event type=%d ch=%d d1=%d d2=%d",
-                                 event.type, event.channel, event.data1, event.data2);
-                        uint8_t rcin, rb1, rb2, rb3;
-                        if (event_to_packet(&event, &rcin, &rb1, &rb2, &rb3)) {
-                            MIDI_route_packet(MIDI_TRANSPORT_SAM2695, rcin, rb1, rb2, rb3);
-                        }
-                        queue_event(g_sam_event_queue, &event, "SAM");
-                    }
-                }
-            }
-        }
-    }
-
-    /* Process USB-MIDI device input (routes only; see usbdev_input_wanted) */
-    if (usbdev_available) {
-        while (g_usbdev_transport.ops->bytes_available(g_usbdev_transport.ctx) >= 4) {
-            int read_len = g_usbdev_transport.ops->read_bytes(g_usbdev_transport.ctx,
-                                                              buffer, buffer_size);
-            if (read_len <= 0) break;
-            for (int i = 0; i + 3 < read_len; i += 4) {
-                MIDI_route_packet(MIDI_TRANSPORT_USB_DEVICE, buffer[i] & 0x0F,
-                                  buffer[i + 1], buffer[i + 2], buffer[i + 3]);
-                if (midi_parser_feed_usb(g_usbdev_parser, buffer[i] & 0x0F,
-                                         buffer[i + 1], buffer[i + 2], buffer[i + 3],
-                                         (uint64_t)esp_timer_get_time(), &event)
-                    && event.sysex_data) {
-                    free(event.sysex_data);   /* parsed for the clock only */
-                }
-            }
-        }
-    }
-
-    /* Process the further packet sources (routes only) */
-    for (midi_tmask_t bit = 1; packet_sources && bit; bit <<= 1) {
-        if (!(packet_sources & bit)) continue;
+    for (midi_tmask_t bit = 1; sources && bit; bit <<= 1) {
+        if (!(sources & bit)) continue;
         const midi_transport_t *t = MIDI_transport_get(bit);
         if (!t) continue;
-        while (t->ops->bytes_available(t->ctx) >= 4) {
-            int read_len = t->ops->read_bytes(t->ctx, buffer, buffer_size);
-            if (read_len <= 0) break;
-            midi_parser_t *clock = tracked_parser(bit);
-            for (int i = 0; i + 3 < read_len; i += 4) {
-                MIDI_route_packet(bit, buffer[i] & 0x0F,
-                                  buffer[i + 1], buffer[i + 2], buffer[i + 3]);
-                if (clock && midi_parser_feed_usb(clock, buffer[i] & 0x0F,
-                                                  buffer[i + 1], buffer[i + 2], buffer[i + 3],
-                                                  (uint64_t)esp_timer_get_time(), &event)
-                    && event.sysex_data) {
-                    free(event.sysex_data);   /* parsed for the clock only */
-                }
-            }
+        if (MIDI_transport_flags(bit) & MIDI_TRANSPORT_F_BYTE_SOURCE) {
+            read_byte_source(bit, t, buffer, buffer_size);
+        } else {
+            read_packet_source(bit, t, buffer, buffer_size);
         }
     }
     return true;
@@ -745,14 +469,8 @@ static bool midi_input_pass(uint8_t *buffer, size_t buffer_size)
 /* What the task does as it ends */
 static void midi_input_finish(void)
 {
-    /* Mark as not running before cleanup */
     g_input_running = false;
-
-    /* Reset parsers (running status, SysEx, BPM tracker) */
-    midi_parser_reset(g_usb_parser);
-    midi_parser_reset(g_sam_parser);
-    midi_parser_reset(g_usbdev_parser);
-
+    reset_parsers();   /* running status, SysEx, BPM tracker */
     ESP_LOGI(INPUT_TAG, "Input task stopped");
 }
 
@@ -772,8 +490,7 @@ void MIDI_Input_poll(void)
     }
 }
 #else
-/* Background task that reads from USB-MIDI and SAM2695, forwards along the
- * routes and queues events */
+/* Background task that reads the input sources and forwards along the routes */
 static void midi_input_task(void *arg)
 {
     /* Large buffer to drain RX buffer completely each iteration */
@@ -801,135 +518,29 @@ static void midi_input_task(void *arg)
 }
 #endif
 
-/*
- * Initialize input task
- */
 int MIDI_Input_init(void)
 {
-    if (g_usb_event_queue != NULL && g_sam_event_queue != NULL
-        && g_usb_parser != NULL && g_sam_parser != NULL && g_usbdev_parser != NULL) {
-        return 0;  /* Already initialized */
-    }
-
-    /* Ensure DEBUG level logging is enabled for MIDI_INPUT */
-    esp_log_level_set(INPUT_TAG, ESP_LOG_DEBUG);
-
-    /* Create USB event queue */
-    if (g_usb_event_queue == NULL) {
-        g_usb_event_queue = xQueueCreate(MIDI_EVENT_QUEUE_SIZE, sizeof(midi_event_t));
-        if (g_usb_event_queue == NULL) {
-            ESP_LOGE(INPUT_TAG, "Failed to create USB event queue");
-            return -1;
-        }
-    }
-
-    /* Create SAM2695 event queue */
-    if (g_sam_event_queue == NULL) {
-        g_sam_event_queue = xQueueCreate(MIDI_EVENT_QUEUE_SIZE, sizeof(midi_event_t));
-        if (g_sam_event_queue == NULL) {
-            ESP_LOGE(INPUT_TAG, "Failed to create SAM event queue");
-            vQueueDelete(g_usb_event_queue);
-            g_usb_event_queue = NULL;
-            return -1;
-        }
-    }
-
-    /* Create parsers */
-    if (g_usb_parser == NULL) {
-        g_usb_parser = midi_parser_new(MIDI_SOURCE_USB);
-        if (g_usb_parser == NULL) {
-            ESP_LOGE(INPUT_TAG, "Failed to allocate USB parser");
-            return -1;
-        }
-    }
-    if (g_sam_parser == NULL) {
-        g_sam_parser = midi_parser_new(MIDI_SOURCE_SAM2695);
-        if (g_sam_parser == NULL) {
-            ESP_LOGE(INPUT_TAG, "Failed to allocate SAM parser");
-            midi_parser_free(g_usb_parser);
-            g_usb_parser = NULL;
-            return -1;
-        }
-    }
-    if (g_usbdev_parser == NULL) {
-        g_usbdev_parser = midi_parser_new(MIDI_SOURCE_USB);
-        if (g_usbdev_parser == NULL) {
-            ESP_LOGE(INPUT_TAG, "Failed to allocate USB device parser");
-            return -1;
-        }
-    }
-
-    ESP_LOGI(INPUT_TAG, "Input initialized (USB and SAM2695 queues + parsers)");
-    return 0;
+    if (g_input_wake == NULL) g_input_wake = xSemaphoreCreateBinary();
+    return g_input_wake ? 0 : -1;
 }
 
-/*
- * Deinitialize input task
- */
 void MIDI_Input_deinit(void)
 {
     MIDI_Input_stop();
-
-    if (g_usb_event_queue != NULL) {
-        vQueueDelete(g_usb_event_queue);
-        g_usb_event_queue = NULL;
-    }
-
-    if (g_sam_event_queue != NULL) {
-        vQueueDelete(g_sam_event_queue);
-        g_sam_event_queue = NULL;
-    }
-
-    if (g_usb_parser != NULL) {
-        midi_parser_free(g_usb_parser);
-        g_usb_parser = NULL;
-    }
-    if (g_sam_parser != NULL) {
-        midi_parser_free(g_sam_parser);
-        g_sam_parser = NULL;
-    }
-    if (g_usbdev_parser != NULL) {
-        midi_parser_free(g_usbdev_parser);
-        g_usbdev_parser = NULL;
-    }
 }
 
-/*
- * Start background processing task
- */
 int MIDI_Input_start(void)
 {
-    if (MIDI_Input_init() != 0) {
+    if (MIDI_Input_init() != 0) return -1;
+    if (g_input_running) return 0;
+
+    midi_tmask_t sources = sources_wanted();
+    if (!sources) {
+        ESP_LOGD(INPUT_TAG, "Input task not started: nothing to read yet");
         return -1;
     }
-
-    if (g_input_running) {
-        return 0;  /* Already running */
-    }
-
-    /* Check if at least one input source is available via the Transport interface */
-    bool usb_midi_available = g_usb_transport.ops->is_connected(g_usb_transport.ctx);
-    bool sam2695_available  = sam_input_wanted();
-    bool usbdev_available   = usbdev_input_wanted();
-    midi_tmask_t packet_sources = packet_sources_wanted();
-
-    ESP_LOGI(INPUT_TAG, "Starting input task - USB MIDI: %s, SAM2695: %s, USB device: %s, others: 0x%04X",
-             usb_midi_available ? "available" : "not available",
-             sam2695_available ? "available" : "not available",
-             usbdev_available ? "routed" : "not routed",
-             (unsigned)packet_sources);
-
-    if (!usb_midi_available && !sam2695_available && !usbdev_available && !packet_sources) {
-        ESP_LOGW(INPUT_TAG, "Cannot start input task: no input sources available");
-        return -1;
-    }
-
-    /* Reset parsers (running status, SysEx, BPM tracker) */
-    midi_parser_reset(g_usb_parser);
-    midi_parser_reset(g_sam_parser);
-    midi_parser_reset(g_usbdev_parser);
-
-    if (g_input_wake == NULL) g_input_wake = xSemaphoreCreateBinary();
+    ESP_LOGI(INPUT_TAG, "Starting input task - sources 0x%04X", (unsigned)sources);
+    reset_parsers();
 
     g_input_running = true;
 #if defined(MIDI_INPUT_POLLED)
@@ -939,150 +550,113 @@ int MIDI_Input_start(void)
     BaseType_t ret = xTaskCreatePinnedToCore(
         midi_input_task,
         "midi_input",
-        4096,  /* Increased stack size */
+        4096,
         NULL,
         MIDI_INPUT_TASK_PRIORITY,
         &g_input_task,
-        1   /* Core 1, same as PicoRuby (consumer of events) */
+        1   /* Core 1, with PicoRuby */
     );
 #endif
-
     if (ret != pdTRUE) {
         ESP_LOGE(INPUT_TAG, "Failed to create input task");
         g_input_running = false;
         return -1;
     }
-
-    g_input_was_started = true;  /* Mark that input task was started (for auto-restart on reconnect) */
-    ESP_LOGI(INPUT_TAG, "Input task started successfully");
+    g_input_was_started = true;
     return 0;
 }
 
-/*
- * Check if input task was ever started (for auto-restart logic)
- */
 bool MIDI_Input_was_started(void)
 {
     return g_input_was_started;
 }
 
-/*
- * Drain a queue, freeing any SysEx payloads to avoid leaks.
- */
-static void drain_event_queue(QueueHandle_t q)
-{
-    if (q == NULL) return;
-    midi_event_t event;
-    while (xQueueReceive(q, &event, 0) == pdTRUE) {
-        if (event.sysex_data) {
-            free(event.sysex_data);
-        }
-    }
-}
-
-/*
- * Stop background processing task
- */
-void MIDI_Input_set_queueing(bool on)
-{
-    g_queue_events = on;
-}
-
 int MIDI_Input_start_routing(void)
 {
-    /* Mark the task as wanted even if no source is connected yet: the
-     * USB host driver restarts it on (re)connect when this is set. */
+    /* Mark the task as wanted even if no source is connected yet: it starts
+     * once one reports CONNECTED (transport_listener). */
     g_input_was_started = true;
     return MIDI_Input_start();
 }
 
 int MIDI_route_start_source(midi_tmask_t src_bit)
 {
-    if ((src_bit & (MIDI_ROUTE_INPUT_SOURCES | g_packet_sources)) == 0) return 0;
-    /* The UART's own task keeps its RX buffer from overflowing; it needs the
-     * driver installed (MIDIDevices.sam2695) and an RX pin. */
-    if (src_bit == MIDI_TRANSPORT_SAM2695
-        && UART_MIDI_get_status() == UART_MIDI_READY
-        && !UART_MIDI_Input_is_running()) {
-        UART_MIDI_Input_start();
-    }
+    uint8_t flags = MIDI_transport_flags(src_bit);
+    if (!(flags & (MIDI_TRANSPORT_F_PACKET_SOURCE | MIDI_TRANSPORT_F_BYTE_SOURCE))) return 0;
+    /* A transport that has to be told to receive (a UART's own task, which
+     * keeps its RX buffer from overflowing) */
+    const midi_transport_t *t = MIDI_transport_get(src_bit);
+    if (t && t->ops && t->ops->start_input) t->ops->start_input(t->ctx);
     return MIDI_Input_start_routing();
 }
 
 void MIDI_Input_stop(void)
 {
-    if (!g_input_running) {
-        return;
-    }
-
-    /* Routes still need the task: only empty the queues MIDI::Input no
-     * longer reads. */
-    if (MIDI_route_active()) {
-        drain_event_queue(g_usb_event_queue);
-        drain_event_queue(g_sam_event_queue);
-        return;
-    }
+    if (!g_input_running) return;
+    /* Routes still need the task */
+    if (MIDI_route_active()) return;
 
     g_input_running = false;
-
     /* Wait for task to finish */
     vTaskDelay(pdMS_TO_TICKS(50));
     g_input_task = NULL;
-
-    /* Drain queues (frees SysEx buffers), then reset to clear any stale state */
-    drain_event_queue(g_usb_event_queue);
-    drain_event_queue(g_sam_event_queue);
-    if (g_usb_event_queue != NULL) xQueueReset(g_usb_event_queue);
-    if (g_sam_event_queue != NULL) xQueueReset(g_sam_event_queue);
-
-    /* Reset parsers so next run starts cleanly */
-    midi_parser_reset(g_usb_parser);
-    midi_parser_reset(g_sam_parser);
-
+    reset_parsers();
     ESP_LOGI(INPUT_TAG, "Input task stopped");
 }
 
-/*
- * Check if input task is running
- */
 bool MIDI_Input_is_running(void)
 {
     return g_input_running;
+}
+
+float MIDI_Input_get_external_bpm_from(midi_tmask_t src_bit)
+{
+    return midi_parser_get_external_bpm(parser_for(src_bit));  /* NULL-safe */
+}
+
+void MIDI_Input_reset_external_clock_from(midi_tmask_t src_bit)
+{
+    midi_parser_t *p = parser_for(src_bit);
+    if (p) midi_parser_reset_external_clock(p);
 }
 
 /*
  * What the transports report (picoruby-midi_transport's events). A transport
  * gem registers itself and reports there without knowing picoruby-midi; this
  * is where the input task hears of it:
- *   REGISTERED    PACKET_SOURCE -> read it (MIDI_Input_add_packet_source),
- *                 TRACK_CLOCK   -> measure its clock (MIDI_Input_track_clock)
- *   CONNECTED     start again the input a disconnect stopped (MIDI::Input),
- *                 or that routes made before the device came want
- *   DISCONNECTED  the first USB host device: stop the input (MIDI::Input
- *                 reads it; with routes left the task only drains its queues,
- *                 see MIDI_Input_stop)
+ *   REGISTERED    an input source (PACKET_SOURCE / BYTE_SOURCE) becomes a
+ *                 route source; a byte source or one whose clock is tracked
+ *                 (TRACK_CLOCK) gets its parser
+ *   UNREGISTERED  no longer a route source
+ *   CONNECTED     start the input task again if it was wanted (routes made
+ *                 before the device came, or a replug)
  *   DATA_READY    wake the input task now
+ * A disconnect needs nothing: the task ends by itself when nothing is left
+ * to read.
  */
 static void transport_listener(midi_tmask_t bit, midi_transport_event_t ev, void *arg)
 {
     (void)arg;
+    int i = input_bit_index(bit);
+    if (i < 0) return;
     switch (ev) {
     case MIDI_TRANSPORT_EV_REGISTERED: {
         uint8_t flags = MIDI_transport_flags(bit);
-        if (flags & MIDI_TRANSPORT_F_PACKET_SOURCE) MIDI_Input_add_packet_source(bit);
-        if (flags & MIDI_TRANSPORT_F_TRACK_CLOCK) MIDI_Input_track_clock(bit);
+        if (flags & (MIDI_TRANSPORT_F_PACKET_SOURCE | MIDI_TRANSPORT_F_BYTE_SOURCE)) {
+            MIDI_route_set_source(bit, true);
+        }
+        if ((flags & (MIDI_TRANSPORT_F_BYTE_SOURCE | MIDI_TRANSPORT_F_TRACK_CLOCK)) && g_parsers[i] == NULL) {
+            g_parsers[i] = midi_parser_new((flags & MIDI_TRANSPORT_F_BYTE_SOURCE) ? MIDI_SOURCE_SAM2695
+                                                                                   : MIDI_SOURCE_USB);
+        }
         break;
     }
-    case MIDI_TRANSPORT_EV_CONNECTED:
-        if (MIDI_Input_was_started() && !MIDI_Input_is_running()) {
-            if (MIDI_Input_start() != 0) ESP_LOGW(INPUT_TAG, "Failed to restart the input task");
-        }
+    case MIDI_TRANSPORT_EV_UNREGISTERED:
+        /* The parser stays: the input task may be using it */
+        MIDI_route_set_source(bit, false);
         break;
-    case MIDI_TRANSPORT_EV_DISCONNECTED:
-        if (bit == MIDI_TRANSPORT_USB && MIDI_Input_is_running()) {
-            ESP_LOGI(INPUT_TAG, "Stopping MIDI input task due to disconnect");
-            MIDI_Input_stop();
-        }
+    case MIDI_TRANSPORT_EV_CONNECTED:
+        if (MIDI_Input_was_started() && !MIDI_Input_is_running()) MIDI_Input_start();
         break;
     case MIDI_TRANSPORT_EV_DATA_READY:
         MIDI_Input_kick();
@@ -1097,139 +671,6 @@ __attribute__((constructor))
 static void listen_to_transports(void)
 {
     MIDI_transport_set_listener(transport_listener, NULL);
-}
-
-/*
- * Get number of events available (legacy - uses USB queue)
- */
-int MIDI_Input_events_available(void)
-{
-    return MIDI_Input_events_available_usb();
-}
-
-/*
- * Get number of events available from USB queue
- */
-int MIDI_Input_events_available_usb(void)
-{
-    if (g_usb_event_queue == NULL) {
-        return 0;
-    }
-    return (int)uxQueueMessagesWaiting(g_usb_event_queue);
-}
-
-/*
- * Get number of events available from SAM2695 queue
- */
-int MIDI_Input_events_available_sam(void)
-{
-    if (g_sam_event_queue == NULL) {
-        return 0;
-    }
-    return (int)uxQueueMessagesWaiting(g_sam_event_queue);
-}
-
-/*
- * Pop event from queue (legacy - uses USB queue)
- */
-bool MIDI_Input_pop_event(midi_event_t *event)
-{
-    return MIDI_Input_pop_event_usb(event);
-}
-
-/*
- * Pop event from USB queue
- */
-bool MIDI_Input_pop_event_usb(midi_event_t *event)
-{
-    if (g_usb_event_queue == NULL || event == NULL) {
-        return false;
-    }
-    return xQueueReceive(g_usb_event_queue, event, 0) == pdTRUE;
-}
-
-/*
- * Pop event from SAM2695 queue
- */
-bool MIDI_Input_pop_event_sam(midi_event_t *event)
-{
-    if (g_sam_event_queue == NULL || event == NULL) {
-        return false;
-    }
-    return xQueueReceive(g_sam_event_queue, event, 0) == pdTRUE;
-}
-
-/*
- * Get external BPM calculated from incoming MIDI clock (USB-MIDI)
- * Returns 0.0 if not enough data
- */
-float MIDI_Input_get_external_bpm_usb(void)
-{
-    return midi_parser_get_external_bpm(g_usb_parser);
-}
-
-/*
- * Get external BPM calculated from incoming MIDI clock (SAM2695/MIDI-DIN)
- * Returns 0.0 if not enough data
- */
-float MIDI_Input_get_external_bpm_sam(void)
-{
-    return midi_parser_get_external_bpm(g_sam_parser);
-}
-
-/*
- * Get external BPM calculated from incoming MIDI clock (legacy - returns USB BPM)
- * Returns 0.0 if not enough data
- */
-float MIDI_Input_get_external_bpm(void)
-{
-    return midi_parser_get_external_bpm(g_usb_parser);
-}
-
-/*
- * Reset external clock tracking for USB-MIDI (call on MIDI Start)
- */
-void MIDI_Input_reset_external_clock_usb(void)
-{
-    midi_parser_reset_external_clock(g_usb_parser);
-}
-
-/*
- * Reset external clock tracking for SAM2695 (call on MIDI Start)
- */
-void MIDI_Input_reset_external_clock_sam(void)
-{
-    midi_parser_reset_external_clock(g_sam_parser);
-}
-
-/*
- * Reset external clock tracking (legacy - resets both)
- */
-void MIDI_Input_reset_external_clock(void)
-{
-    MIDI_Input_reset_external_clock_usb();
-    MIDI_Input_reset_external_clock_sam();
-}
-
-static midi_parser_t *parser_for(midi_tmask_t src_bit)
-{
-    switch (src_bit) {
-    case MIDI_TRANSPORT_USB:        return g_usb_parser;
-    case MIDI_TRANSPORT_SAM2695:    return g_sam_parser;
-    case MIDI_TRANSPORT_USB_DEVICE: return g_usbdev_parser;
-    default:                        return tracked_parser(src_bit);
-    }
-}
-
-float MIDI_Input_get_external_bpm_from(midi_tmask_t src_bit)
-{
-    return midi_parser_get_external_bpm(parser_for(src_bit));  /* NULL-safe */
-}
-
-void MIDI_Input_reset_external_clock_from(midi_tmask_t src_bit)
-{
-    midi_parser_t *p = parser_for(src_bit);
-    if (p) midi_parser_reset_external_clock(p);
 }
 
 /* ========================================
