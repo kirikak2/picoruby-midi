@@ -35,8 +35,10 @@ end
 ```
 
 `MIDI.on` is a filter with no destination (below), so it hears every
-route source: the USB-MIDI host, the UART, the USB-MIDI device and
-transports that push their own output. (`MIDI::Input` is deprecated.)
+route source: the transports the input task reads (the USB-MIDI host's
+devices, the UART, the USB-MIDI device, BLE-MIDI) and transports that push
+their own output. (`MIDI::Input` is deprecated; it is now a layer over
+`MIDI.on`.)
 
 ### Route one transport to another (MIDI Thru)
 
@@ -53,12 +55,16 @@ MIDI.unroute(MIDIDevices.usb_midi_host)                                 # all ro
 MIDI.unroute_all
 ```
 
-Sources are the transports the input task reads (USB-MIDI host, UART),
-plus transports that produce MIDI themselves and declare it with
+Sources are the transports the input task reads -- the ones that registered
+as input sources (`MIDI_TRANSPORT_F_PACKET_SOURCE` / `_BYTE_SOURCE`: the
+USB-MIDI host's devices, the USB-MIDI device, a UART, BLE-MIDI) -- plus
+transports that produce MIDI themselves and declare it with
 `MIDI_route_set_source()` -- they look up their destinations with
 `MIDI_route_targets()` and send on their own (an on-screen keyboard, for
-example). Any transport in the registry can be a destination. A
-`MIDI::Input` on the source still receives every message, routed or not.
+example). Any transport in the registry can be a destination. No transport
+has a fixed bit: each takes the lowest free one when it registers and tells
+it (`transport_id`). Listeners (`MIDI.on`) on a source still receive every
+message, routed or not.
 
 ### Filter a route in Ruby
 
@@ -154,7 +160,8 @@ MIDI.on_bpm_change { |new_bpm| puts "BPM is now #{new_bpm}" }
 - `MIDI.on(from, type = :any, channel: nil) { |m| ... }` / `MIDI.off(from, type = nil, handler = nil)` -
   Listeners. `:any` is every channel message; realtime types only when named.
 - `MIDI.external_bpm(from)` / `MIDI.reset_external_clock(from)` - Tempo of the
-  clock arriving on a source (USB host, UART, USB device).
+  clock arriving on a source (one registered with `MIDI_TRANSPORT_F_TRACK_CLOCK`
+  or as a byte source: the USB host's devices, the UART, the USB device, BLE-MIDI).
 - `MIDI.run_filters(max = 64)` - Run queued filter work (for loops of your own).
 - `MIDI.filter_stats` - `{ overflows: }`.
 - `MIDI.bpm_loop(bpm = nil, output:, ...)` - Legacy version of `start!`.
@@ -196,14 +203,21 @@ What filters and listeners get: `type`, `channel`, `note` / `velocity`,
 
 ### `MIDI::Input` (deprecated: use `MIDI.on`)
 
+A thin layer over `MIDI.on` on the device's transport: any transport that
+is a route source works.
+
 - `MIDI::Input.new(device, auto_process: true)`
 - `on(event_type) { |event| ... }` where `event_type` is `:note_on`,
   `:note_off`, `:control_change`, `:program_change`, `:pitch_bend`,
   `:poly_aftertouch`, `:channel_pressure`, `:clock`, `:start`, `:stop`,
-  `:continue`, `:system_reset`, `:sysex`, or `:any`
-- `start` / `stop` - Start/stop the background read task
-- `process(max_events = 64)` - Pop and dispatch queued events
-- `external_bpm` - Current external BPM (from incoming clock)
+  `:continue`, `:system_reset`, or `:any`. SysEx does not come through
+  (`MIDI.on` does not take it). The event is a Hash: `type:`, `source:` (the
+  source's name, or nil), `channel:`, and `note:` / `velocity:`, `cc:` /
+  `value:`, `program:`, `value:` (pitch bend), `note:` / `pressure:`,
+  `pressure:` by type
+- `start` / `stop` - Start/stop listening
+- `process(max_events = 64)` - Run the filters and dispatch what arrived
+- `external_bpm` / `reset_external_clock` - The device's incoming clock
 
 ### `MIDI::Clock`
 

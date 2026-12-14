@@ -639,7 +639,24 @@ module MIDI
 
   # Deprecated: use MIDI.on(from, type) { |m| ... } (midi_filter.rb), which
   # also hears the USB-MIDI device and UI::Keys.
+  # Deprecated: use MIDI.on. Kept as a thin layer over it: the events of
+  # one device, as Hashes, to handlers registered with #on and run by
+  # #process (MIDI.sleep_ms runs every MIDI::Input's).
+  #
+  #   input = MIDI::Input.new(MIDI::Device.new(kb))
+  #   input.on(:note_on) { |e| puts e[:note] }
+  #
+  # Channel messages and the system realtime ones (clock, start, continue,
+  # stop, system reset) come through; SysEx does not (MIDI.on does not
+  # take it). Event Hashes: type:, source: (the source's name, or nil),
+  # channel:, and note: / velocity:, cc: / value:, program:, value: (pitch
+  # bend, -8192..8191), note: / pressure:, pressure: by type.
   class Input
+    # What it listens to
+    EVENT_TYPES = [:note_off, :note_on, :poly_aftertouch, :control_change,
+                   :program_change, :channel_pressure, :pitch_bend,
+                   :clock, :start, :continue, :stop, :system_reset]
+
     # @param device [MIDI::Device] MIDI device to read from
     # @param auto_process [Boolean] If true, register for auto-processing
     def initialize(device, auto_process: true)
@@ -650,162 +667,109 @@ module MIDI
       @device = device
       @transport = device.transport
       @handlers = {}
-      @task_started = false
+      @events = []
+      @listener = nil
       @auto_process = auto_process
-
-      # Determine which queue to use based on transport
-      @queue_type = determine_queue_type(@transport)
-
-      # Auto-start and register
       start
       MIDI.register_input(self) if auto_process
     end
 
-    # Determine which queue to use based on transport class
-    # @param transport [Object] Transport instance (SAM2695, UART_MIDI,
-    #   USB_MIDI_HOST, etc.)
-    # @return [Symbol] :usb or :sam2695
-    def determine_queue_type(transport)
-      case transport.class.to_s
-      when "SAM2695", "UART_MIDI"
-        :sam2695
-      else
-        :usb  # USB_MIDI_HOST or unknown — default to USB queue
-      end
-    end
-
-    # Start background input processing task
-    # Call this to begin receiving MIDI events
+    # Start listening (MIDI.on on the device's transport)
     def start
-      return self if @task_started
-
-      # Serial transports (SAM2695, UART_MIDI) own their own input task.
-      # Use class-name comparison instead of is_a? so this works on boards
-      # that don't load the class (constant would be undefined).
-      cls = @transport.class.to_s
-      if cls == "SAM2695" || cls == "UART_MIDI"
-        @transport.start_input
-      end
-
-      ret = _start_task
-      @task_started = (ret == 0)
+      return self if @listener
+      events = @events
+      handler = MIDI.on(@transport, EVENT_TYPES) { |m| events << Input._event(m) }
+      @listener = handler if handler
       self
     end
 
-    # Stop background input processing task
+    # Stop listening
     def stop
-      return self unless @task_started
-      _stop_task
-      @task_started = false
+      return self unless @listener
+      MIDI.off(@transport, nil, @listener)
+      @listener = nil
       MIDI.unregister_input(self)
-
-      cls = @transport.class.to_s
-      if cls == "SAM2695" || cls == "UART_MIDI"
-        @transport.stop_input
-      end
-
       self
     end
 
-    # Check if background task is running
+    # Listening
     def running?
-      _task_running?
+      !@listener.nil?
     end
 
     # Register an event handler
-    # @param event_type [Symbol] Event type:
-    #   :note_on, :note_off, :control_change, :program_change,
-    #   :pitch_bend, :poly_aftertouch, :channel_pressure,
-    #   :clock, :start, :stop, :continue, :system_reset,
-    #   :sysex, :any
-    # @yield [event] Block to call when event occurs
+    # @param event_type [Symbol] one of EVENT_TYPES, or :any
     # @yieldparam event [Hash] Event data
-    #   SysEx events: { type: :sysex, source: :usb|:sam2695,
-    #                   data: Array<Integer> (incl. F0..F7),
-    #                   truncated: true } (truncated only set when
-    #                   message exceeded MIDI_SYSEX_MAX_LEN)
     def on(event_type, &block)
       @handlers[event_type] ||= []
       @handlers[event_type] << block
       self
     end
 
-    # Process pending MIDI events from background task
+    # Run the handlers on what arrived
     # @param max_events [Integer] Maximum events to process per call
     # @return [Integer] Number of events processed
     def process(max_events = 64)
+      MIDI.run_filters
       count = 0
-      while count < max_events
-        # Pop event from the appropriate queue based on transport type
-        event = if @queue_type == :sam2695
-          _pop_event_sam
-        else
-          _pop_event_usb
-        end
-        break if event.nil?
-
-        dispatch_event(event)
+      while count < max_events && @events.size > 0
+        dispatch_event(@events.shift)
         count += 1
       end
-
       count
     end
 
-    # Get number of pending events
+    # Events waiting for #process
     def events_available
-      _events_available
+      @events.size
     end
 
-    # Get external BPM calculated from incoming MIDI clock
-    # Returns BPM from the appropriate source based on transport type
-    # @return [Float] Detected BPM, or 0.0 if not enough data
+    # External BPM of the device's incoming MIDI clock (0.0 until enough
+    # clocks have arrived)
     def external_bpm
-      # Return BPM from the appropriate source based on transport.
-      # Class-name comparison avoids NameError when the class isn't loaded.
-      cls = @transport.class.to_s
-      if cls == "SAM2695" || cls == "UART_MIDI"
-        _external_bpm_sam
-      else
-        # USB-MIDI Host or other transports
-        _external_bpm_usb
-      end
+      MIDI.external_bpm(@transport)
     end
 
-    # Get external BPM from USB-MIDI source
-    # @return [Float] Detected BPM, or 0.0 if not enough data
-    def external_bpm_usb
-      _external_bpm_usb
-    end
+    # Deprecated: the same as external_bpm (the device has one source)
+    def external_bpm_usb; external_bpm; end
+    def external_bpm_sam; external_bpm; end
 
-    # Get external BPM from SAM2695 (MIDI-DIN) source
-    # @return [Float] Detected BPM, or 0.0 if not enough data
-    def external_bpm_sam
-      _external_bpm_sam
-    end
-
-    # Reset external clock tracking
-    # Call this when starting to sync to a new clock source
+    # Start a new tempo measurement
     def reset_external_clock
-      _reset_external_clock
+      MIDI.reset_external_clock(@transport)
     end
 
-    # Reset USB-MIDI external clock tracking
-    def reset_external_clock_usb
-      _reset_external_clock_usb
-    end
+    # Deprecated: the same as reset_external_clock
+    def reset_external_clock_usb; reset_external_clock; end
+    def reset_external_clock_sam; reset_external_clock; end
 
-    # Reset SAM2695 (MIDI-DIN) external clock tracking
-    def reset_external_clock_sam
-      _reset_external_clock_sam
+    # A MIDI::Message as MIDI::Input's event Hash
+    def self._event(m)
+      e = { type: m.type, source: m.source, channel: m.channel }
+      case m.type
+      when :note_on, :note_off
+        e[:note] = m.note
+        e[:velocity] = m.velocity
+      when :control_change
+        e[:cc] = m.cc
+        e[:value] = m.data2
+      when :program_change
+        e[:program] = m.program
+      when :pitch_bend
+        e[:value] = m.value
+      when :poly_aftertouch
+        e[:note] = m.data1
+        e[:pressure] = m.data2
+      when :channel_pressure
+        e[:pressure] = m.data1
+      end
+      e
     end
 
     private
 
     def dispatch_event(event)
-      # Call :any handlers
       @handlers[:any]&.each { |h| h.call(event) }
-
-      # Call specific type handlers
       @handlers[event[:type]]&.each { |h| h.call(event) }
     end
   end

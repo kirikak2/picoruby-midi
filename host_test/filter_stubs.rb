@@ -35,9 +35,9 @@ module MIDI
       $stub[:filters] = {}
     end
 
-    # With a bit: a source beyond the built-ins (C starts what reads it)
+    # C starts what reads the source (no source is built in)
     def _route_start(src = nil)
-      $stub[:started] += 1 if src.nil?
+      $stub[:started] += 1
       0
     end
 

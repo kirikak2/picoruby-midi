@@ -47,9 +47,6 @@ module MIDI
   # _pair_key: a source's slot, room for every destination up to DST_RUBY
   PAIR_KEY_STRIDE = DST_RUBY * 2
 
-  # Message#source of the built-in route sources
-  BUILTIN_SOURCES = { 0x01 => :usb_host, 0x02 => :uart, 0x04 => :usb_dev }
-
   # Types a filter takes when given none
   CHANNEL_TYPES = [:note_off, :note_on, :poly_aftertouch, :control_change,
                    :program_change, :channel_pressure, :pitch_bend]
@@ -554,7 +551,7 @@ module MIDI
       dst = ev[0]
       src = ev[1]
       info = $__midi_source_info__[src]
-      source = info ? info[0] : BUILTIN_SOURCES[src]
+      source = info ? info[0] : nil
       device = info ? info[1] : nil
       skey = _pair_key(src, 0)
       bit = 1

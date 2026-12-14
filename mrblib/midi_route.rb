@@ -24,14 +24,15 @@
 #
 #   MIDI.route(kb, syn).filter(types: [:note_on, :note_off]) { |m| m.note += 12; m }
 module MIDI
-  # Transports the input task reads from (USB host 0x01, UART 0x02, USB
-  # device 0x04). A route may also start from any transport in
-  # MIDI._route_sources.
+  # A route may start from any transport in MIDI._route_sources: the ones the
+  # input task reads (registered as input sources: the USB-MIDI host's
+  # devices, the USB-MIDI device, a UART, BLE-MIDI ...) and the ones that
+  # forward their own output (UI::Keys, the clock). No bit is fixed: a
+  # transport tells its own (transport_id).
   #
-  # The USB device is read by the input task only while a route starts from
-  # it; it then takes every packet the PC sends, so do not also poll
-  # USB_MIDI_DEVICE#read_available meanwhile.
-  ROUTE_SOURCES = 0x07
+  # An input source is read by the input task only while a route, filter or
+  # watch starts from it; it then takes every packet that arrives, so do not
+  # also poll its read_available meanwhile.
 
   # channel: value meaning "every channel, plus clock / start / stop / SysEx"
   ROUTE_ALL_CHANNELS = -1
@@ -139,22 +140,13 @@ module MIDI
     end
 
     # Internal: make sure something reads `from` now that a route or filter
-    # starts there.
+    # starts there. C knows what reads a source: the input task for an input
+    # source (after telling a transport that must be told, such as a UART, to
+    # receive), nothing for one that pushes its own packets (UI::Keys, the
+    # clock). Fails (-1) while nothing is connected; the input task starts
+    # once a source reports it is.
     def _start_source(from, src)
-      # Beyond the built-ins C knows what reads a source: the input task for
-      # further USB host devices (on a hub), nothing for one that pushes its
-      # own packets (UI::Keys, the clock)
-      return _route_start(src) if (src & ROUTE_SOURCES) == 0
-
-      # A UART transport reads only once its own input is started.
-      transport = from.respond_to?(:transport) ? from.transport : from
-      if transport.respond_to?(:start_input) &&
-         !(transport.respond_to?(:input_running?) && transport.input_running?)
-        transport.start_input
-      end
-      # Fails (-1) while the USB host has no device; the USB host driver
-      # starts the task once one is plugged in.
-      _route_start
+      _route_start(src)
     end
   end
 

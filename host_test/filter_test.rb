@@ -276,5 +276,36 @@ MIDI.off(0x20, nil, h)
 check "virtual: listening off", 0, $stub[:vlisten]
 $stub[:virtual] = nil
 
+# --- MIDI::Input (deprecated): a layer over MIDI.on -----------------------------
+
+reset
+class FakeDevice
+  def initialize(t); @t = t; end
+  def transport; @t; end
+end
+MIDI._set_source_info(0x01, :keyboard, nil)
+inp = MIDI::Input.new(FakeDevice.new(HOST), auto_process: false)
+check "input listens", true, $stub[:filters].key?([0x01, MIDI::DST_RUBY])
+check "input running", true, inp.running?
+seen = []
+inp.on(:note_on) { |e| seen << e }
+anyc = 0
+inp.on(:any) { |e| anyc += 1 }
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0x9, 0x92, 60, 100]
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0xB, 0xB2, 74, 64]
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0xE, 0xE0, 0x00, 0x40]
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0xF, 0xF8, 0, 0]
+check "input processed", 4, inp.process
+check "input note_on", [{ type: :note_on, source: :keyboard, channel: 2, note: 60, velocity: 100 }], seen
+check "input any", 4, anyc
+check "input nothing left", 0, inp.events_available
+inp.on(:control_change) { |e| seen << e }
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0xB, 0xB2, 74, 64]
+inp.process
+check "input cc", { type: :control_change, source: :keyboard, channel: 2, cc: 74, value: 64 }, seen.last
+inp.stop
+check "input stopped", false, $stub[:filters].key?([0x01, MIDI::DST_RUBY])
+check "input not running", false, inp.running?
+
 puts "#{$passed} passed, #{$failed} failed"
 exit(1) if $failed > 0

@@ -105,17 +105,12 @@ midi_tmask_t MIDI_route_targets(midi_tmask_t src_bit, uint8_t cin, uint8_t b1);
 /* Whether any route, filter or watch starts from `src_bit`. */
 bool MIDI_route_from(midi_tmask_t src_bit);
 
-/* Built-in route sources: the transports the input task reads (USB host
- * 0x01, UART 0x02, USB device 0x04). */
-#define MIDI_ROUTE_INPUT_SOURCES 0x07
-
-/* Declare (on) or retract (off) `bit` as a route source besides the
- * built-in ones. Such a source forwards its own packets (see
- * MIDI_route_targets / MIDI_route_packet); the input task never reads it. */
+/* Declare (on) or retract (off) `bit` as a route source: a transport the
+ * input task reads (the port declares those as they register), or one that
+ * forwards its own packets (see MIDI_route_targets / MIDI_route_packet). */
 void MIDI_route_set_source(midi_tmask_t bit, bool on);
 
-/* Every transport a route may start from: MIDI_ROUTE_INPUT_SOURCES plus the
- * declared ones. */
+/* Every transport a route may start from: the declared ones. */
 midi_tmask_t MIDI_route_sources(void);
 
 /* Forward one packet received on `src_bit` along the matching routes.
