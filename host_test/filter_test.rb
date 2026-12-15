@@ -94,8 +94,8 @@ check "route started input", 1, $stub[:started]
 reset
 check "route clock only", MIDI::Route, MIDI.route(HOST, AMY, channel: :clock).class
 check "clock only reaches C as -2", [[0x01, 0x08, -2]], $stub[:routes]
-check_raises("bad channel symbol", "0..15 or :clock") { MIDI.route(HOST, AMY, channel: :notes) }
-check_raises("bad channel number", "0..15 or :clock") { MIDI.route(HOST, AMY, channel: 16) }
+check_raises("bad channel symbol", "0..15, :clock or :sysex") { MIDI.route(HOST, AMY, channel: :notes) }
+check_raises("bad channel number", "0..15, :clock or :sysex") { MIDI.route(HOST, AMY, channel: 16) }
 
 reset
 check "route several", MIDI::Route, MIDI.route(HOST, AMY, channel: [0, 9, :clock]).class
@@ -103,7 +103,7 @@ check "several reach C as a selection", [[0x01, 0x08, -3, 0x10201]], $stub[:rout
 check "several read back", [0, 9, :clock], MIDI._route_channel(-3, 0x10201)
 check "one read back", 9, MIDI._route_channel(9, 0x200)
 check "all read back", nil, MIDI._route_channel(-1, 0x20000)
-check_raises("bad channel in a list", "0..15 or :clock") { MIDI.route(HOST, AMY, channel: [0, 16]) }
+check_raises("bad channel in a list", "0..15, :clock or :sysex") { MIDI.route(HOST, AMY, channel: [0, 16]) }
 check_raises("empty channel list", "not be empty") { MIDI.route(HOST, AMY, channel: []) }
 
 reset
@@ -204,7 +204,7 @@ check "unfilter keeps nothing for Ruby", true, $stub[:filters].key?([0x01, 0x08]
 
 reset
 check_raises("bad source", "source must be") { MIDI.filter(AMY, HOST) { |x| x } }
-check_raises("bad type", "unknown message type") { MIDI.filter(HOST, AMY, types: :sysex) { |x| x } }
+check_raises("bad type", "unknown message type") { MIDI.filter(HOST, AMY, types: :system) { |x| x } }
 check_raises("bad overflow", "overflow must be") { MIDI.filter(HOST, AMY, overflow: :later) { |x| x } }
 check_raises("bad channel", "channel must be") { MIDI.filter(HOST, AMY, channel: 16) { |x| x } }
 check_raises("no block", "block is required") { MIDI.filter(HOST, AMY) }
@@ -306,6 +306,92 @@ check "input cc", { type: :control_change, source: :keyboard, channel: 2, cc: 74
 inp.stop
 check "input stopped", false, $stub[:filters].key?([0x01, MIDI::DST_RUBY])
 check "input not running", false, inp.running?
+
+# --- SysEx ------------------------------------------------------------------------
+
+DT1 = [0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0xF7]
+
+reset
+check "sysex route", MIDI::Route, MIDI.route(HOST, AMY, channel: :sysex).class
+check "sysex route reaches C as a selection", [[0x01, 0x08, -3, 0x40000]], $stub[:routes]
+check "sysex read back", :sysex, MIDI._route_channel(-3, 0x40000)
+MIDI.route(UART, AMY, channel: [0, :clock, :sysex])
+check "sysex in a list", 0x50001, $stub[:routes].last[3]
+check "sysex list read back", [0, :clock, :sysex], MIDI._route_channel(-3, 0x50001)
+
+reset
+got = []
+MIDI._set_source_info(0x01, :keyboard, :dev)
+MIDI.on(HOST, :sysex) { |m| got << [m.type, m.data, m.source, m.sysex?] }
+check "sysex listener C type", MIDI::FILTER_TYPE_SYSEX, $stub[:filters][[0x01, MIDI::DST_RUBY]][0]
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0x4, 0, 0, 0, DT1.dup]
+MIDI.run_filters
+check "sysex heard whole", [[:sysex, DT1, :keyboard, true]], got
+check "sysex not a channel message", false, got.size > 0 && MIDI::Message._from_sysex(DT1).channel_message?
+MIDI.on(HOST) { |m| got << :any }
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0x4, 0, 0, 0, DT1.dup]
+MIDI.run_filters
+check ":any is channel messages only", 2, got.size
+check "any + sysex C types", MIDI::FILTER_TYPE_SYSEX | (0x7F << 8),
+      $stub[:filters][[0x01, MIDI::DST_RUBY]][0]
+
+# A filter on a route: rewrite the SysEx, or turn it into something else
+reset
+MIDI.filter(HOST, AMY, types: :sysex) do |m|
+  m.data[6] = 0x7F
+  [m, MIDI::Message.new(:program_change, 0, 5)]
+end
+check "sysex filter C type", MIDI::FILTER_TYPE_SYSEX, $stub[:filters][[0x01, 0x08]][0]
+$stub[:queue] << [0x08, 0x01, 0x4, 0, 0, 0, DT1.dup]
+MIDI.run_filters
+check "sysex filtered and sent", [[0x08, :sysex, DT1[0, 6] + [0x7F, 0xF7]], [0x08, 0xC, 0xC0, 5, 0]],
+      $stub[:sent]
+check "the queued bytes untouched", 0x00, DT1[6]
+
+# A filter making SysEx from a note; the bytes are made whole as they go
+reset
+MIDI.filter(HOST, AMY, types: :note_on) { |m| MIDI::Message.sysex([0x7E, 0x7F, 0x06, 0x01]) }
+$stub[:queue] << [0x08, 0x01, 0x9, 0x90, 60, 100]
+MIDI.run_filters
+check "sysex made by a filter", [[0x08, :sysex, [0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]]], $stub[:sent]
+check "sysex_bytes clamps and closes", [0xF0, 0x7F, 0x01, 0xF7],
+      MIDI::Message.new(:sysex, data: [0xF0, 0xFF, 0x81]).sysex_bytes
+check "sysex raw", nil, MIDI::Message.sysex([1]).raw
+check "sysex with data", [0xF0, 2, 0xF7], MIDI::Message.sysex([1]).with(data: [0xF0, 2, 0xF7]).data
+c = MIDI::Message.sysex([1])
+d = c.with(channel: 0)
+d.data[1] = 9
+check "sysex with copies the bytes", [0xF0, 1, 0xF7], c.data
+check "sysex to_s", "#<MIDI::Message sysex 3 bytes>", c.to_s
+
+# A SysEx whose filter went away after it was queued goes on as it came
+reset
+MIDI.route(HOST, AMY)
+$stub[:queue] << [0x08, 0x01, 0x4, 0, 0, 0, DT1.dup]
+MIDI.run_filters
+check "orphan sysex sent", [[0x08, :sysex, DT1]], $stub[:sent]
+
+# Into the virtual port: to its listeners
+reset
+$stub[:virtual] = 0x20
+heard = []
+MIDI.on(0x20, :sysex) { |m| heard << m.data }
+check "virtual sysex listened", MIDI::FILTER_TYPE_SYSEX, $stub[:vlisten]
+$stub[:queue] << [MIDI::DST_VIRTUAL, 0x01, 0x4, 0, 0, 0, DT1.dup]
+MIDI.run_filters
+check "virtual sysex heard", [DT1], heard
+check "virtual sysex not sent", [], $stub[:sent]
+$stub[:virtual] = nil
+
+# MIDI::Input hands it on as data:
+reset
+inp = MIDI::Input.new(FakeDevice.new(HOST), auto_process: false)
+sx = []
+inp.on(:sysex) { |e| sx << e }
+$stub[:queue] << [MIDI::DST_RUBY, 0x01, 0x4, 0, 0, 0, DT1.dup]
+inp.process
+check "input sysex", [{ type: :sysex, source: :keyboard, channel: 0, data: DT1 }], sx
+inp.stop
 
 puts "#{$passed} passed, #{$failed} failed"
 exit(1) if $failed > 0

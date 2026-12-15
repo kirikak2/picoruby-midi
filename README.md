@@ -148,8 +148,9 @@ MIDI.on_bpm_change { |new_bpm| puts "BPM is now #{new_bpm}" }
 - `MIDI.route(from, to, channel: nil)` - Forward messages from one transport
   (or `MIDI::Device`) to another in C. `channel:` 0..15 passes only that
   channel's voice messages; `:clock` only timing clock, start / continue /
-  stop and song position; `nil` passes every channel plus clock / start /
-  stop / SysEx. Returns `false` when the route table (8 entries) is full.
+  stop and song position; `:sysex` only SysEx; an Array of those for
+  several (`[0, 9, :clock, :sysex]`); `nil` passes every channel plus clock /
+  start / stop / SysEx. Returns `false` when the route table (32 entries) is full.
   Returns a `MIDI::Route` (`#filter`, `#unfilter`, `#unroute`).
 - `MIDI.unroute(from, to = nil)` / `MIDI.unroute_all` - Remove routes (and
   their filters).
@@ -158,7 +159,9 @@ MIDI.on_bpm_change { |new_bpm| puts "BPM is now #{new_bpm}" }
   listener. Returns the block, or `false` when a table is full.
 - `MIDI.unfilter(from, to = nil, handler = nil)` - Remove filters (not listeners).
 - `MIDI.on(from, type = :any, channel: nil) { |m| ... }` / `MIDI.off(from, type = nil, handler = nil)` -
-  Listeners. `:any` is every channel message; realtime types only when named.
+  Listeners. `:any` is every channel message; realtime types and `:sysex`
+  only when named. A SysEx comes whole (`m.data` = `[0xF0, ..., 0xF7]`);
+  `MIDI::Message.sysex(bytes)` makes one for a filter to send.
 - `MIDI.external_bpm(from)` / `MIDI.reset_external_clock(from)` - Tempo of the
   clock arriving on a source (one registered with `MIDI_TRANSPORT_F_TRACK_CLOCK`
   or as a byte source: the USB host's devices, the UART, the USB device, BLE-MIDI).
@@ -210,11 +213,10 @@ is a route source works.
 - `on(event_type) { |event| ... }` where `event_type` is `:note_on`,
   `:note_off`, `:control_change`, `:program_change`, `:pitch_bend`,
   `:poly_aftertouch`, `:channel_pressure`, `:clock`, `:start`, `:stop`,
-  `:continue`, `:system_reset`, or `:any`. SysEx does not come through
-  (`MIDI.on` does not take it). The event is a Hash: `type:`, `source:` (the
-  source's name, or nil), `channel:`, and `note:` / `velocity:`, `cc:` /
-  `value:`, `program:`, `value:` (pitch bend), `note:` / `pressure:`,
-  `pressure:` by type
+  `:continue`, `:system_reset`, `:sysex`, or `:any`. The event is a Hash:
+  `type:`, `source:` (the source's name, or nil), `channel:`, and `note:` /
+  `velocity:`, `cc:` / `value:`, `program:`, `value:` (pitch bend), `note:` /
+  `pressure:`, `pressure:`, `data:` (a SysEx's bytes, F0..F7) by type
 - `start` / `stop` - Start/stop listening
 - `process(max_events = 64)` - Run the filters and dispatch what arrived
 - `external_bpm` / `reset_external_clock` - The device's incoming clock

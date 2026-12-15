@@ -15,6 +15,11 @@
 #
 #   MIDI.on(kb, :note_on) { |m| puts m.note }
 #
+# SysEx comes as one Message per whole message (types: :sysex), F0 to F7 in
+# m.data; C gathers its packets first:
+#
+#   MIDI.on(kb, :sysex) { |m| p m.data }    # => [0xF0, 0x41, ..., 0xF7]
+#
 # The blocks run on the VM task wherever the script lets MIDI run:
 # MIDI.sleep_ms, MIDI.bpm_loop / MIDI.start! and MIDI.process_all_inputs
 # (and UI.process on Midori). A script that sleeps with plain sleep_ms does
@@ -50,6 +55,9 @@ module MIDI
   # Types a filter takes when given none
   CHANNEL_TYPES = [:note_off, :note_on, :poly_aftertouch, :control_change,
                    :program_change, :channel_pressure, :pitch_bend]
+  # A filter type bit (bit n = CIN n): CIN 4's bit stands for a whole SysEx
+  # (MIDI_FILTER_TYPE_SYSEX)
+  FILTER_TYPE_SYSEX = 0x10
 
   # One MIDI message as a filter or listener sees it.
   class Message
@@ -72,13 +80,17 @@ module MIDI
     }
 
     attr_accessor :type, :channel, :data1, :data2
+    # A SysEx's bytes, F0 first and F7 last (Array of Integer; nil for any
+    # other message). Change it to send something else.
+    attr_accessor :data
     # Route source as a Symbol (:usb_host, :uart, :usb_dev, or as registered)
     attr_reader :source
     # MIDI::Device of the source, when one was registered for it
     attr_reader :device
 
-    # @param type [Symbol] :note_on, :control_change, :clock, ...
-    def initialize(type, channel = 0, data1 = 0, data2 = 0, source: nil, device: nil)
+    # @param type [Symbol] :note_on, :control_change, :clock, :sysex, ...
+    # @param data [Array<Integer>, nil] a SysEx's bytes (see .sysex)
+    def initialize(type, channel = 0, data1 = 0, data2 = 0, source: nil, device: nil, data: nil)
       @type = type
       @channel = channel
       @data1 = data1
@@ -86,6 +98,22 @@ module MIDI
       @source = source
       @device = device
       @raw = nil
+      @data = data
+    end
+
+    # A SysEx message. Bytes without the F0 / F7 around them get them.
+    #
+    #   MIDI::Message.sysex([0x7E, 0x7F, 0x06, 0x01])   # identity request
+    def self.sysex(bytes, source: nil, device: nil)
+      data = bytes.dup
+      data.unshift(0xF0) unless data[0] == 0xF0
+      data << 0xF7 unless data[-1] == 0xF7
+      new(:sysex, 0, 0, 0, source: source, device: device, data: data)
+    end
+
+    # Internal: a SysEx from the filter queue (the whole message)
+    def self._from_sysex(bytes, source = nil, device = nil)
+      new(:sysex, 0, 0, 0, source: source, device: device, data: bytes)
     end
 
     # Internal: a USB-MIDI packet as a Message. A note on with velocity 0 is
@@ -111,6 +139,10 @@ module MIDI
 
     def channel_message?
       !STATUS[@type].nil?
+    end
+
+    def sysex?
+      @type == :sysex
     end
 
     def note;          @data1;     end
@@ -148,10 +180,12 @@ module MIDI
       end
     end
 
-    # A copy with some fields changed.
-    def with(type: nil, channel: nil, note: nil, velocity: nil, cc: nil, value: nil, program: nil)
+    # A copy with some fields changed (data: a SysEx's bytes).
+    def with(type: nil, channel: nil, note: nil, velocity: nil, cc: nil, value: nil, program: nil,
+             data: nil)
       m = Message.new(type || @type, channel || @channel, @data1, @data2,
-                      source: @source, device: @device)
+                      source: @source, device: @device,
+                      data: data || (@data ? @data.dup : nil))
       m._raw = @raw
       m.data1 = note if note
       m.data1 = cc if cc
@@ -161,8 +195,10 @@ module MIDI
       m
     end
 
-    # [cin, b1, b2, b3]. Data bytes are clamped to 0..127.
+    # [cin, b1, b2, b3]. Data bytes are clamped to 0..127. nil for a SysEx
+    # (several packets: see #sysex_bytes).
     def raw
+      return nil if @type == :sysex
       status = STATUS[@type]
       if status
         [status >> 4, status | (@channel & 0x0F), _clamp7(@data1), _clamp7(@data2)]
@@ -173,9 +209,26 @@ module MIDI
       end
     end
 
+    # A SysEx's bytes as they go out: F0 first, F7 last, data bytes 0..127
+    def sysex_bytes
+      out = [0xF0]
+      d = @data || []
+      i = d[0] == 0xF0 ? 1 : 0
+      last = d.size
+      last -= 1 if last > 0 && d[last - 1] == 0xF7
+      while i < last
+        out << (d[i].to_i & 0x7F)
+        i += 1
+      end
+      out << 0xF7
+      out
+    end
+
     def to_s
       if channel_message?
         "#<MIDI::Message #{@type} ch=#{@channel} #{@data1} #{@data2}>"
+      elsif @type == :sysex
+        "#<MIDI::Message sysex #{@data ? @data.size : 0} bytes>"
       else
         "#<MIDI::Message #{@type}>"
       end
@@ -240,7 +293,8 @@ module MIDI
     # @param to [Object, nil] destination; nil for a listener (see MIDI.on)
     # @param types [Symbol, Array<Symbol>, nil] message types the block gets
     #   (default: every channel message). :clock / :start / :stop /
-    #   :continue only when named. Other types pass the block unchanged.
+    #   :continue and :sysex only when named. Other types pass the block
+    #   unchanged.
     # @param channel [Integer, nil] 0..15 to give the block only that channel
     # @param overflow [Symbol] :bypass (send on unfiltered) or :drop, when
     #   the script has not let the filters run for too long
@@ -488,7 +542,7 @@ module MIDI
       return CHANNEL_TYPES if types.nil?
       list = types.is_a?(Array) ? types : [types]
       list.each do |t|
-        unless Message::STATUS[t] || Message::REALTIME_STATUS[t]
+        unless Message::STATUS[t] || Message::REALTIME_STATUS[t] || t == :sysex
           raise ArgumentError, "MIDI.filter: unknown message type #{t.inspect}"
         end
       end
@@ -509,6 +563,8 @@ module MIDI
           if s
             bits |= 1 << (s >> 4)
             bits |= 1 << 0x9 if t == :note_off   # note on, velocity 0
+          elsif t == :sysex
+            bits |= FILTER_TYPE_SYSEX
           else
             bits |= 1 << 0xF
           end
@@ -553,6 +609,7 @@ module MIDI
       info = $__midi_source_info__[src]
       source = info ? info[0] : nil
       device = info ? info[1] : nil
+      sysex = ev[6]
       skey = _pair_key(src, 0)
       bit = 1
       while bit <= DST_RUBY
@@ -560,7 +617,8 @@ module MIDI
           list = $__midi_filters__[skey + bit]
           if list
             # A fresh Message per destination: the blocks may change it
-            m = Message._from_packet(ev[2], ev[3], ev[4], ev[5], source, device)
+            m = sysex ? Message._from_sysex(sysex.dup, source, device) :
+                        Message._from_packet(ev[2], ev[3], ev[4], ev[5], source, device)
             if bit == DST_RUBY
               _filter_listen(list, m)
             else
@@ -568,14 +626,22 @@ module MIDI
             end
           elsif bit != DST_RUBY
             # Its filter went away after the packet was queued: send it as is
-            _deliver(bit, ev[2], ev[3], ev[4], ev[5], source, device)
+            if sysex
+              _transport_send_sysex(bit, sysex)
+            else
+              _deliver(bit, ev[2], ev[3], ev[4], ev[5], source, device)
+            end
           end
         end
         bit = bit << 1
       end
       # Routed into the virtual port: its listeners (MIDI.on(port))
       if (dst & DST_VIRTUAL) != 0
-        _deliver(_route_virtual, ev[2], ev[3], ev[4], ev[5], source, device)
+        if sysex
+          _deliver_message(_route_virtual, Message._from_sysex(sysex, source, device))
+        else
+          _deliver(_route_virtual, ev[2], ev[3], ev[4], ev[5], source, device)
+        end
       end
     end
 
@@ -590,6 +656,21 @@ module MIDI
       end
       list = $__midi_filters__[_pair_key(virt, DST_RUBY)]
       _filter_listen(list, Message._from_packet(cin, b1, b2, b3, source, device)) if list
+    end
+
+    # One Message to a route destination after the filters (see _deliver):
+    # a SysEx goes as its packets
+    def _deliver_message(dst, m)
+      virt = _route_virtual
+      if virt != 0 && dst == virt
+        list = $__midi_filters__[_pair_key(virt, DST_RUBY)]
+        _filter_listen(list, m) if list
+      elsif m.type == :sysex
+        _transport_send_sysex(dst, m.sysex_bytes)
+      else
+        p = m.raw
+        _transport_send(dst, p[0], p[1], p[2], p[3])
+      end
     end
 
     def _filter_matches?(f, m)
@@ -632,10 +713,7 @@ module MIDI
         msgs = out
         break if msgs.size == 0
       end
-      msgs.each do |x|
-        p = x.raw
-        _deliver(dst, p[0], p[1], p[2], p[3], x.source, x.device)
-      end
+      msgs.each { |x| _deliver_message(dst, x) }
     end
   end
 end

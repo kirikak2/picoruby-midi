@@ -41,9 +41,10 @@ module MIDI
   # MIDI._route_get's channel for a route passing several channels / the clock
   ROUTE_SEVERAL = -3
   # A route's selection (MIDI._route_get's 4th element): bits 0..15 the
-  # channels, then the clock, then everything
+  # channels, then the clock, everything, and SysEx
   ROUTE_SEL_CLOCK = 0x10000
   ROUTE_SEL_ALL = 0x20000
+  ROUTE_SEL_SYSEX = 0x40000
 
   class << self
     # Forward messages from one transport to another.
@@ -52,9 +53,9 @@ module MIDI
     # @param to [Object] destination transport, or a MIDI::Device on it
     # @param channel [Integer, Symbol, Array, nil] 0..15 to pass only that
     #   channel's voice messages; :clock to pass only the clock (timing
-    #   clock, start / continue / stop, song position); an Array of those
-    #   for several (`[0, 9, :clock]`); nil (default) passes every channel
-    #   and system messages
+    #   clock, start / continue / stop, song position); :sysex to pass only
+    #   SysEx; an Array of those for several (`[0, 9, :clock, :sysex]`); nil
+    #   (default) passes every channel and system messages, SysEx included
     # @return [MIDI::Route, false] false if the route table is full
     def route(from, to, channel: nil)
       src = _check_source(from, "MIDI.route")
@@ -69,6 +70,8 @@ module MIDI
         result = _route_add_sel(src, dst, sel)
       elsif channel.nil?
         result = _route_add(src, dst, ROUTE_ALL_CHANNELS)
+      elsif channel == :sysex
+        result = _route_add_sel(src, dst, ROUTE_SEL_SYSEX)
       else
         _route_selection(channel)   # Raises for a bad one
         result = _route_add(src, dst, channel == :clock ? ROUTE_CLOCK_ONLY : channel)
@@ -78,18 +81,20 @@ module MIDI
       Route.new(from, to, channel)
     end
 
-    # Internal: the selection bit of one channel: argument (0..15 or :clock)
+    # Internal: the selection bit of one channel: argument (0..15, :clock
+    # or :sysex)
     def _route_selection(channel)
       return ROUTE_SEL_CLOCK if channel == :clock
+      return ROUTE_SEL_SYSEX if channel == :sysex
       if channel.is_a?(Integer) && channel >= 0 && channel <= 15
         return 1 << channel
       end
-      raise ArgumentError, "MIDI.route: channel must be 0..15 or :clock"
+      raise ArgumentError, "MIDI.route: channel must be 0..15, :clock or :sysex"
     end
 
     # Internal: a route's channel as MIDI.route takes it -- nil, 0..15,
-    # :clock or an Array of those -- from MIDI._route_get's channel and
-    # selection
+    # :clock, :sysex or an Array of those -- from MIDI._route_get's channel
+    # and selection
     def _route_channel(ch, sel)
       return :clock if ch == ROUTE_CLOCK_ONLY
       return ch if ch >= 0
@@ -101,6 +106,8 @@ module MIDI
         c += 1
       end
       list << :clock if (sel & ROUTE_SEL_CLOCK) != 0
+      list << :sysex if (sel & ROUTE_SEL_SYSEX) != 0
+      return :sysex if list.size == 1 && list[0] == :sysex
       list
     end
 

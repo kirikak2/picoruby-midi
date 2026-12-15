@@ -8,6 +8,7 @@
 #include "../../include/midi.h"
 #include "../../include/midi_route.h"
 #include "midi_transport.h"   /* picoruby-midi_transport */
+#include "midi_packet.h"      /* picoruby-midi_transport */
 
 /*
  * MIDI::Clock (class methods: the one clock of the process)
@@ -393,6 +394,37 @@ c_midi_transport_send(mrbc_vm *vm, mrbc_value v[], int argc)
     SET_NIL_RETURN();
 }
 
+static int send_packet_to(void *arg, uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    MIDI_transport_send(*(midi_tmask_t *)arg, 0, cin, b1, b2, b3);
+    return 0;
+}
+
+/*
+ * MIDI._transport_send_sysex(mask, bytes): one whole SysEx (an Array of
+ * bytes, F0 first and F7 last), as packets
+ */
+static void
+c_midi_transport_send_sysex(mrbc_vm *vm, mrbc_value v[], int argc)
+{
+    if (argc < 2 || v[2].tt != MRBC_TT_ARRAY) {
+        SET_NIL_RETURN();
+        return;
+    }
+    int n = mrbc_array_size(&v[2]);
+    uint8_t *bytes = n > 0 ? (uint8_t *)mrbc_alloc(vm, (unsigned int)n) : NULL;
+    if (bytes) {
+        for (int i = 0; i < n; i++) {
+            mrbc_value e = mrbc_array_get(&v[2], i);
+            bytes[i] = e.tt == MRBC_TT_INTEGER ? (uint8_t)e.i : 0;
+        }
+        midi_tmask_t m = (midi_tmask_t)GET_INT_ARG(1);
+        midi_packet_send_message(bytes, (size_t)n, send_packet_to, &m);
+        mrbc_free(vm, bytes);
+    }
+    SET_NIL_RETURN();
+}
+
 /*
  * Filters (MIDI.filter / MIDI.on). Same contracts as the mruby binding.
  */
@@ -430,15 +462,27 @@ c_midi_filter_pop(mrbc_vm *vm, mrbc_value v[], int argc)
     uint32_t dst;
     midi_tmask_t src;
     uint8_t cin, b1, b2, b3;
-    if (!MIDI_Filter_pop(&dst, &src, &cin, &b1, &b2, &b3)) {
+    uint8_t *sysex = NULL;
+    uint16_t sysex_len = 0;
+    if (!MIDI_Filter_pop(&dst, &src, &cin, &b1, &b2, &b3, &sysex, &sysex_len)) {
         SET_NIL_RETURN();
         return;
     }
     int vals[6] = { (int)dst, src, cin, b1, b2, b3 };
-    mrbc_value arr = mrbc_array_new(vm, 6);
+    mrbc_value arr = mrbc_array_new(vm, sysex ? 7 : 6);
     for (int i = 0; i < 6; i++) {
         mrbc_value iv = mrbc_integer_value(vals[i]);
         mrbc_array_set(&arr, i, &iv);
+    }
+    if (sysex) {
+        /* A SysEx: its bytes (F0..F7) as a 7th element */
+        mrbc_value data = mrbc_array_new(vm, sysex_len);
+        for (int i = 0; i < sysex_len; i++) {
+            mrbc_value iv = mrbc_integer_value(sysex[i]);
+            mrbc_array_set(&data, i, &iv);
+        }
+        mrbc_array_set(&arr, 6, &data);
+        MIDI_route_sysex_free(sysex);
     }
     SET_RETURN(arr);
 }
@@ -515,6 +559,7 @@ mrbc_midi_init(mrbc_vm *vm)
     mrbc_define_method(vm, module_MIDI, "_route_sources", c_midi_route_sources);
     mrbc_define_method(vm, module_MIDI, "_route_targets_of", c_midi_route_targets_of);
     mrbc_define_method(vm, module_MIDI, "_transport_send", c_midi_transport_send);
+    mrbc_define_method(vm, module_MIDI, "_transport_send_sysex", c_midi_transport_send_sysex);
     mrbc_define_method(vm, module_MIDI, "_route_watch", c_midi_route_watch);
     mrbc_define_method(vm, module_MIDI, "_route_virtual", c_midi_route_virtual);
     mrbc_define_method(vm, module_MIDI, "_route_virtual_listen", c_midi_route_virtual_listen);

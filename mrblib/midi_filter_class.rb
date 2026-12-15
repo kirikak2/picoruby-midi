@@ -639,8 +639,7 @@ module MIDI
       list = list.select { |x| x.is_a?(Message) }
       _run_from(i, list).each do |x|
         _track(x)
-        p = x.raw
-        MIDI._deliver(@dst, p[0], p[1], p[2], p[3], x.source, x.device)
+        MIDI._deliver_message(@dst, x)
       end
     end
 

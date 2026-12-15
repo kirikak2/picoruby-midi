@@ -26,6 +26,10 @@
 #define FAKES MIDI_TRANSPORT_REGISTRY_SIZE
 static int g_hits[FAKES];
 static uint8_t g_last[FAKES][4];
+/* Every packet sent to fake 3 (bit 0x08), in order */
+#define LOG_CAP 4096
+static uint8_t g_log3[LOG_CAP][4];
+static int g_log3_n;
 
 static int fake_send(void *ctx, uint8_t cable, uint8_t cin,
                      uint8_t b1, uint8_t b2, uint8_t b3)
@@ -34,13 +38,18 @@ static int fake_send(void *ctx, uint8_t cable, uint8_t cin,
     (void)cable;
     g_hits[i]++;
     g_last[i][0] = cin; g_last[i][1] = b1; g_last[i][2] = b2; g_last[i][3] = b3;
+    if (i == 3 && g_log3_n < LOG_CAP) {
+        g_log3[g_log3_n][0] = cin; g_log3[g_log3_n][1] = b1;
+        g_log3[g_log3_n][2] = b2; g_log3[g_log3_n][3] = b3;
+        g_log3_n++;
+    }
     return 0;
 }
 
 static const midi_transport_ops_t fake_ops = { .send_packet = fake_send };
 static midi_transport_t g_t[FAKES];
 
-static void reset_hits(void) { memset(g_hits, 0, sizeof(g_hits)); }
+static void reset_hits(void) { memset(g_hits, 0, sizeof(g_hits)); g_log3_n = 0; }
 
 /* Register `t` under `want` (free): no bit is reserved, so occupy the free
  * bits below it with placeholders first, and free those again */
@@ -62,7 +71,7 @@ static midi_tmask_t register_as(midi_tmask_t want, midi_transport_t *t)
 }
 
 /* Fake filter queue */
-#define SINK_CAP 4
+#define SINK_CAP 8
 static midi_filter_event_t g_sunk[SINK_CAP];
 static int g_sunk_n;
 
@@ -306,7 +315,7 @@ int main(void)
     EXPECT_EQ(MIDI_route_selection(16), 0);
     EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, 0), -1);                       /* empty */
     EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, MIDI_ROUTE_SEL_ALL | 1), -1);  /* ALL is alone */
-    EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, 1u << 18), -1);                /* unknown bit */
+    EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, 1u << 19), -1);                /* unknown bit */
     uint32_t sel = 0x0001 | 0x0200 | MIDI_ROUTE_SEL_CLOCK;           /* channels 1, 10 + clock */
     EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, sel), 0);
     EXPECT_EQ(MIDI_route_add_selection(0x01, 0x02, sel), 0);          /* merged */
@@ -434,6 +443,190 @@ int main(void)
         MIDI_route_set_filter_sink(NULL);
         MIDI_transport_unregister(0x20);
         reset_hits(); g_sunk_n = 0;
+    }
+
+    printf("sysex: route selection\n");
+    {
+        reset_hits();
+        EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, MIDI_ROUTE_SEL_SYSEX), 0);
+        EXPECT_EQ(MIDI_route_add(0x01, 0x02, 0), 0);                       /* channel 1 only */
+        EXPECT_EQ(MIDI_route_add(0x01, 0x04, MIDI_ROUTE_ALL_CHANNELS), 0);
+        MIDI_route_packet(0x01, 0x4, 0xF0, 0x7E, 0x7F);
+        MIDI_route_packet(0x01, 0x7, 0x06, 0x01, 0xF7);
+        EXPECT_EQ(g_hits[3], 2); EXPECT_EQ(g_hits[1], 0); EXPECT_EQ(g_hits[2], 2);
+        EXPECT_EQ(g_last[3][0], 0x7); EXPECT_EQ(g_last[3][3], 0xF7);
+        MIDI_route_packet(0x01, 0x5, 0xF7, 0, 0);                         /* an end alone */
+        EXPECT_EQ(g_hits[3], 3);
+        MIDI_route_packet(0x01, 0x9, 0x90, 60, 100);
+        MIDI_route_packet(0x01, 0x5, 0xF6, 0, 0);                         /* tune request: no SysEx */
+        MIDI_route_packet(0x01, 0xF, 0xF8, 0, 0);
+        EXPECT_EQ(g_hits[3], 3); EXPECT_EQ(g_hits[1], 1); EXPECT_EQ(g_hits[2], 6);
+        EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, MIDI_ROUTE_SEL_SYSEX | 0x0001 | MIDI_ROUTE_SEL_CLOCK), 0);
+        EXPECT_EQ(MIDI_route_targets(0x01, 0x4, 0x01), 0x08 | 0x04);
+        EXPECT_EQ(MIDI_route_channel(MIDI_ROUTE_SEL_SYSEX), MIDI_ROUTE_SEVERAL);
+        EXPECT_EQ(MIDI_route_add_selection(0x01, 0x08, MIDI_ROUTE_SEL_ALL | MIDI_ROUTE_SEL_SYSEX), -1);
+        MIDI_route_clear();
+        reset_hits();
+    }
+
+    /* A Roland DT1: 8 bytes in three packets */
+    static const uint8_t DT1[8] = { 0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0xF7 };
+#define SEND_DT1(src) do { \
+        MIDI_route_packet((src), 0x4, 0xF0, 0x41, 0x10); \
+        MIDI_route_packet((src), 0x4, 0x42, 0x12, 0x40); \
+        MIDI_route_packet((src), 0x6, 0x00, 0xF7, 0); \
+    } while (0)
+#define EXPECT_DT1(ev) do { \
+        EXPECT_EQ((ev).cin, 0x4); EXPECT_EQ((ev).sysex_len, 8); \
+        EXPECT_EQ(memcmp((ev).sysex, DT1, 8), 0); \
+    } while (0)
+
+    printf("sysex: a listener gets the whole message\n");
+    {
+        reset_hits(); g_sunk_n = 0;
+        MIDI_route_set_filter_sink(fake_sink);
+        EXPECT_EQ(MIDI_route_add(0x01, 0x08, MIDI_ROUTE_ALL_CHANNELS), 0);
+        EXPECT_EQ(MIDI_route_set_filter(0x01, MIDI_ROUTE_DST_RUBY, MIDI_FILTER_TYPE_SYSEX, -1, 0), 0);
+        MIDI_route_packet(0x01, 0x4, 0xF0, 0x41, 0x10);
+        MIDI_route_packet(0x01, 0x4, 0x42, 0x12, 0x40);
+        EXPECT_EQ(g_sunk_n, 0);                                  /* not until its end */
+        MIDI_route_packet(0x01, 0x6, 0x00, 0xF7, 0);
+        EXPECT_EQ(g_sunk_n, 1);
+        EXPECT_EQ(g_sunk[0].dst, MIDI_ROUTE_DST_RUBY); EXPECT_EQ(g_sunk[0].src, 0x01);
+        EXPECT_DT1(g_sunk[0]);
+        EXPECT_EQ(g_hits[3], 3);                                 /* the route: as it came */
+        EXPECT_EQ(g_log3[2][0], 0x6);
+        MIDI_route_sysex_free(g_sunk[0].sysex);
+        MIDI_route_packet(0x01, 0x9, 0x90, 60, 100);             /* not a listened type */
+        MIDI_route_packet(0x01, 0x5, 0xF6, 0, 0);                /* CIN 5, but no SysEx */
+        EXPECT_EQ(g_sunk_n, 1);
+        g_sunk_n = 0;
+        MIDI_route_packet(0x01, 0x6, 0xF0, 0xF7, 0);             /* empty, in one packet */
+        EXPECT_EQ(g_sunk_n, 1); EXPECT_EQ(g_sunk[0].sysex_len, 2);
+        MIDI_route_sysex_free(g_sunk[0].sysex);
+        g_sunk_n = 0;
+        MIDI_route_packet(0x01, 0x4, 0x01, 0x02, 0x03);          /* no start: not gathered */
+        MIDI_route_packet(0x01, 0x5, 0xF7, 0, 0);
+        EXPECT_EQ(g_sunk_n, 0);
+        reset_hits();
+    }
+
+    printf("sysex: a filter takes it from its destination\n");
+    {
+        EXPECT_EQ(MIDI_route_set_filter(0x01, 0x08, MIDI_FILTER_TYPE_SYSEX, -1, MIDI_FILTER_OVERFLOW_BYPASS), 0);
+        SEND_DT1(0x01);
+        EXPECT_EQ(g_hits[3], 0);
+        EXPECT_EQ(g_sunk_n, 1); EXPECT_EQ(g_sunk[0].dst, 0x08 | MIDI_ROUTE_DST_RUBY);
+        EXPECT_DT1(g_sunk[0]);
+        MIDI_route_sysex_free(g_sunk[0].sysex);
+        g_sunk_n = 0;
+        /* A filter's channel narrows channel messages only */
+        EXPECT_EQ(MIDI_route_set_filter(0x01, 0x08, MIDI_FILTER_TYPE_SYSEX | 0x0200, 9,
+                                        MIDI_FILTER_OVERFLOW_BYPASS), 0);
+        SEND_DT1(0x01);
+        EXPECT_EQ(g_hits[3], 0); EXPECT_EQ(g_sunk_n, 1);
+        MIDI_route_sysex_free(g_sunk[0].sysex);
+        g_sunk_n = 0;
+        MIDI_route_packet(0x01, 0x9, 0x90, 60, 100);             /* ch 1: direct */
+        EXPECT_EQ(g_hits[3], 1); EXPECT_EQ(g_sunk_n, 0);
+        reset_hits();
+    }
+
+    printf("sysex: queue full\n");
+    {
+        EXPECT_EQ(MIDI_route_clear_filter(0x01, MIDI_ROUTE_DST_RUBY), 1);
+        EXPECT_EQ(MIDI_route_set_filter(0x01, 0x08, MIDI_FILTER_TYPE_SYSEX, -1, MIDI_FILTER_OVERFLOW_BYPASS), 0);
+        g_sunk_n = SINK_CAP;
+        uint32_t before = MIDI_route_filter_overflows();
+        SEND_DT1(0x01);                                          /* bypass: sent whole at its end */
+        EXPECT_EQ(MIDI_route_filter_overflows(), before + 1);
+        EXPECT_EQ(g_log3_n, 3);
+        EXPECT_EQ(g_log3[0][0], 0x4); EXPECT_EQ(g_log3[0][1], 0xF0);
+        EXPECT_EQ(g_log3[1][0], 0x4); EXPECT_EQ(g_log3[1][1], 0x42);
+        EXPECT_EQ(g_log3[2][0], 0x6); EXPECT_EQ(g_log3[2][1], 0x00); EXPECT_EQ(g_log3[2][2], 0xF7);
+        reset_hits();
+        EXPECT_EQ(MIDI_route_set_filter(0x01, 0x08, MIDI_FILTER_TYPE_SYSEX, -1, MIDI_FILTER_OVERFLOW_DROP), 0);
+        SEND_DT1(0x01);
+        EXPECT_EQ(g_hits[3], 0);
+        EXPECT_EQ(MIDI_route_filter_overflows(), before + 2);
+        g_sunk_n = 0;
+        reset_hits();
+    }
+
+    printf("sysex: too long\n");
+    {
+        EXPECT_EQ(MIDI_route_set_filter(0x01, 0x08, MIDI_FILTER_TYPE_SYSEX, -1, MIDI_FILTER_OVERFLOW_BYPASS), 0);
+        uint32_t before = MIDI_route_filter_overflows();
+        int packets = MIDI_ROUTE_SYSEX_MAX / 3 + 20;
+        MIDI_route_packet(0x01, 0x4, 0xF0, 1, 2);
+        for (int i = 1; i < packets; i++) MIDI_route_packet(0x01, 0x4, 3, 4, 5);
+        MIDI_route_packet(0x01, 0x5, 0xF7, 0, 0);
+        EXPECT_EQ(g_sunk_n, 0);
+        EXPECT_EQ(MIDI_route_filter_overflows(), before + 1);
+        EXPECT_EQ(g_hits[3], packets + 1);                       /* all of it, in order */
+        EXPECT_EQ(g_log3[0][1], 0xF0);
+        int cin4 = 0;
+        for (int i = 0; i < g_log3_n; i++) if (g_log3[i][0] == 0x4) cin4++;
+        EXPECT_EQ(cin4, packets);
+        EXPECT_EQ(g_log3[g_log3_n - 1][0], 0x5);
+        reset_hits();
+        EXPECT_EQ(MIDI_route_set_filter(0x01, 0x08, MIDI_FILTER_TYPE_SYSEX, -1, MIDI_FILTER_OVERFLOW_DROP), 0);
+        MIDI_route_packet(0x01, 0x4, 0xF0, 1, 2);
+        for (int i = 1; i < packets; i++) MIDI_route_packet(0x01, 0x4, 3, 4, 5);
+        MIDI_route_packet(0x01, 0x5, 0xF7, 0, 0);
+        EXPECT_EQ(g_hits[3], 0); EXPECT_EQ(g_sunk_n, 0);
+        SEND_DT1(0x01);                                          /* the next one: gathered again */
+        EXPECT_EQ(g_sunk_n, 1); EXPECT_DT1(g_sunk[0]);
+        MIDI_route_sysex_free(g_sunk[0].sysex);
+        g_sunk_n = 0;
+        reset_hits();
+    }
+
+    printf("sysex: waiting ones are limited\n");
+    {
+        EXPECT_EQ(MIDI_route_set_filter(0x01, 0x08, MIDI_FILTER_TYPE_SYSEX, -1, MIDI_FILTER_OVERFLOW_BYPASS), 0);
+        for (int i = 0; i < MIDI_ROUTE_SYSEX_PENDING; i++) SEND_DT1(0x01);
+        EXPECT_EQ(g_sunk_n, MIDI_ROUTE_SYSEX_PENDING); EXPECT_EQ(g_hits[3], 0);
+        SEND_DT1(0x01);                                          /* one too many: bypass */
+        EXPECT_EQ(g_sunk_n, MIDI_ROUTE_SYSEX_PENDING); EXPECT_EQ(g_hits[3], 3);
+        MIDI_route_sysex_free(g_sunk[0].sysex);                  /* Ruby took one */
+        SEND_DT1(0x01);
+        EXPECT_EQ(g_sunk_n, MIDI_ROUTE_SYSEX_PENDING + 1); EXPECT_EQ(g_hits[3], 3);
+        for (int i = 1; i < g_sunk_n; i++) MIDI_route_sysex_free(g_sunk[i].sysex);
+        g_sunk_n = 0;
+        reset_hits();
+    }
+
+    printf("sysex: one left open is dropped\n");
+    {
+        MIDI_route_packet(0x01, 0x4, 0xF0, 0x01, 0x02);          /* never ends */
+        SEND_DT1(0x01);
+        EXPECT_EQ(g_sunk_n, 1); EXPECT_DT1(g_sunk[0]);
+        MIDI_route_sysex_free(g_sunk[0].sysex);
+        g_sunk_n = 0;
+        MIDI_route_clear();
+        reset_hits();
+    }
+
+    printf("sysex: into the virtual port\n");
+    {
+        EXPECT_EQ(register_as(0x20, &g_t[5]), 0x20);
+        MIDI_route_set_virtual(0x20);
+        EXPECT_EQ(MIDI_route_add(0x01, 0x20 | 0x08, MIDI_ROUTE_ALL_CHANNELS), 0);
+        SEND_DT1(0x01);                                          /* not listened to */
+        EXPECT_EQ(g_sunk_n, 0); EXPECT_EQ(g_hits[5], 0); EXPECT_EQ(g_hits[3], 3);
+        MIDI_route_set_virtual_listen(MIDI_FILTER_TYPE_SYSEX);
+        SEND_DT1(0x01);
+        EXPECT_EQ(g_sunk_n, 1); EXPECT_EQ(g_sunk[0].dst, MIDI_ROUTE_DST_VIRTUAL);
+        EXPECT_DT1(g_sunk[0]);
+        EXPECT_EQ(g_hits[5], 0); EXPECT_EQ(g_hits[3], 6);
+        MIDI_route_sysex_free(g_sunk[0].sysex);
+        g_sunk_n = 0;
+        MIDI_route_clear();
+        MIDI_route_set_virtual(0);
+        MIDI_route_set_filter_sink(NULL);
+        MIDI_transport_unregister(0x20);
+        reset_hits();
     }
 
     printf("all route tests passed\n");
