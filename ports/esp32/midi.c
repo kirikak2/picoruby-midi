@@ -17,7 +17,11 @@
 #include "../../include/midi_scheduler.h"
 #include "../../include/midi_clock_gen.h"
 #include "midi_transport.h"   /* picoruby-midi_transport */
+#include "midi_packet.h"      /* picoruby-midi_transport */
 #include "../../include/midi_route.h"
+#if defined(CONFIG_SPIRAM) && !defined(MIDORI_SIM)
+#include "esp_heap_caps.h"
+#endif
 
 /* System realtime status bytes the clock sends */
 #define MIDI_STATUS_TIMING_CLOCK 0xF8
@@ -318,10 +322,13 @@ static SemaphoreHandle_t g_input_wake = NULL;
 static volatile bool g_input_running = false;
 static volatile bool g_input_was_started = false;  /* Wanted (for the restart on a connect) */
 
-/* A parser per transport bit, for a byte source (its stream back into
- * packets) and for one whose clock is tracked (external BPM). Allocated when
- * the transport registers; the parser layer is OS-free (src/midi_parser.c). */
+/* A parser per transport bit for one whose clock is tracked (external BPM:
+ * TRACK_CLOCK, and every byte source), and a packetizer for a byte source
+ * (its stream back into packets). Allocated when the transport registers;
+ * both are OS-free (src/midi_parser.c, picoruby-midi_transport's
+ * midi_packet.c). */
 static midi_parser_t *volatile g_parsers[MIDI_TRANSPORT_REGISTRY_SIZE];
+static midi_packet_parser_t *volatile g_packetizers[MIDI_TRANSPORT_REGISTRY_SIZE];
 
 static int input_bit_index(midi_tmask_t bit)
 {
@@ -341,45 +348,23 @@ static void reset_parsers(void)
 {
     for (int i = 0; i < MIDI_TRANSPORT_REGISTRY_SIZE; i++) {
         if (g_parsers[i]) midi_parser_reset(g_parsers[i]);
+        if (g_packetizers[i]) midi_packet_parser_reset(g_packetizers[i]);
     }
+}
+
+/* Realtime packets to a source's clock parser (the BPM). Only those: the
+ * parser would gather every SysEx too, for nothing. */
+static void track_clock(midi_parser_t *clock, uint8_t cin, uint8_t b1)
+{
+    if (clock == NULL || cin != 0xF) return;
+    midi_event_t event;
+    midi_parser_feed_usb(clock, cin, b1, 0, 0, (uint64_t)esp_timer_get_time(), &event);
 }
 
 void MIDI_Input_kick(void)
 {
     SemaphoreHandle_t w = g_input_wake;
     if (w && g_input_running) xSemaphoreGive(w);
-}
-
-/* A parsed event back as a USB-MIDI packet, for routing what arrived as a
- * byte stream. Returns false for what is not forwarded (SysEx). */
-static bool event_to_packet(const midi_event_t *e, uint8_t *cin,
-                            uint8_t *b1, uint8_t *b2, uint8_t *b3)
-{
-    uint8_t ch = e->channel & 0x0F;
-    *b2 = 0;
-    *b3 = 0;
-    switch (e->type) {
-    case MIDI_EVENT_NOTE_ON:         *cin = 0x9; *b1 = 0x90 | ch; *b2 = e->data1; *b3 = e->data2; return true;
-    case MIDI_EVENT_NOTE_OFF:        *cin = 0x8; *b1 = 0x80 | ch; *b2 = e->data1; *b3 = e->data2; return true;
-    case MIDI_EVENT_POLY_AFTERTOUCH: *cin = 0xA; *b1 = 0xA0 | ch; *b2 = e->data1; *b3 = e->data2; return true;
-    case MIDI_EVENT_CONTROL_CHANGE:  *cin = 0xB; *b1 = 0xB0 | ch; *b2 = e->data1; *b3 = e->data2; return true;
-    case MIDI_EVENT_PROGRAM_CHANGE:  *cin = 0xC; *b1 = 0xC0 | ch; *b2 = e->data1; return true;
-    case MIDI_EVENT_CHANNEL_PRESSURE:*cin = 0xD; *b1 = 0xD0 | ch; *b2 = e->data1; return true;
-    case MIDI_EVENT_PITCH_BEND: {
-        int v = e->value + 8192;
-        if (v < 0) v = 0;
-        if (v > 16383) v = 16383;
-        *cin = 0xE; *b1 = 0xE0 | ch; *b2 = v & 0x7F; *b3 = (v >> 7) & 0x7F;
-        return true;
-    }
-    case MIDI_EVENT_CLOCK:          *cin = 0xF; *b1 = 0xF8; return true;
-    case MIDI_EVENT_START:          *cin = 0xF; *b1 = 0xFA; return true;
-    case MIDI_EVENT_CONTINUE:       *cin = 0xF; *b1 = 0xFB; return true;
-    case MIDI_EVENT_STOP:           *cin = 0xF; *b1 = 0xFC; return true;
-    case MIDI_EVENT_ACTIVE_SENSING: *cin = 0xF; *b1 = 0xFE; return true;
-    case MIDI_EVENT_SYSTEM_RESET:   *cin = 0xF; *b1 = 0xFF; return true;
-    default:                        return false;
-    }
 }
 
 /* The sources to read now: registered as input sources, connected, and
@@ -407,36 +392,35 @@ static void read_packet_source(midi_tmask_t bit, const midi_transport_t *t,
                                uint8_t *buffer, size_t buffer_size)
 {
     midi_parser_t *clock = parser_for(bit);
-    midi_event_t event;
     while (t->ops->bytes_available(t->ctx) >= 4) {
         int read_len = t->ops->read_bytes(t->ctx, buffer, buffer_size);
         if (read_len <= 0) break;
         for (int i = 0; i + 3 < read_len; i += 4) {
-            MIDI_route_packet(bit, buffer[i] & 0x0F, buffer[i + 1], buffer[i + 2], buffer[i + 3]);
-            if (clock && midi_parser_feed_usb(clock, buffer[i] & 0x0F,
-                                              buffer[i + 1], buffer[i + 2], buffer[i + 3],
-                                              (uint64_t)esp_timer_get_time(), &event)
-                && event.sysex_data) {
-                free(event.sysex_data);   /* parsed for the clock only */
-            }
+            uint8_t cin = buffer[i] & 0x0F;
+            MIDI_route_packet(bit, cin, buffer[i + 1], buffer[i + 2], buffer[i + 3]);
+            track_clock(clock, cin, buffer[i + 1]);
         }
     }
 }
 
-/* A byte source: parse the stream (which tracks its clock too) and forward
- * each message as a packet. SysEx is not forwarded. */
+/* A byte source: the stream back into packets, each forwarded as it
+ * becomes whole -- every message: running status, System Common, realtime
+ * (the clock too) and SysEx, three bytes a packet as it arrives */
 static void read_byte_source(midi_tmask_t bit, const midi_transport_t *t,
                              uint8_t *buffer, size_t buffer_size)
 {
-    midi_parser_t *p = parser_for(bit);
-    if (p == NULL || t->ops->bytes_available(t->ctx) <= 0) return;
+    int i = input_bit_index(bit);
+    midi_packet_parser_t *pk = i < 0 ? NULL : g_packetizers[i];
+    if (pk == NULL || t->ops->bytes_available(t->ctx) <= 0) return;
+    midi_parser_t *clock = parser_for(bit);
     int read_len = t->ops->read_bytes(t->ctx, buffer, buffer_size);
-    midi_event_t event;
-    for (int i = 0; i < read_len; i++) {
-        if (!midi_parser_feed_raw(p, buffer[i], (uint64_t)esp_timer_get_time(), &event)) continue;
-        uint8_t cin, b1, b2, b3;
-        if (event_to_packet(&event, &cin, &b1, &b2, &b3)) MIDI_route_packet(bit, cin, b1, b2, b3);
-        if (event.sysex_data) free(event.sysex_data);
+    for (int n = 0; n < read_len; n++) {
+        uint8_t pkts[2][4];
+        int k = midi_packet_parse_byte(pk, buffer[n], pkts);
+        for (int j = 0; j < k; j++) {
+            MIDI_route_packet(bit, pkts[j][0], pkts[j][1], pkts[j][2], pkts[j][3]);
+            track_clock(clock, pkts[j][0], pkts[j][1]);
+        }
     }
 }
 
@@ -649,6 +633,11 @@ static void transport_listener(midi_tmask_t bit, midi_transport_event_t ev, void
             g_parsers[i] = midi_parser_new((flags & MIDI_TRANSPORT_F_BYTE_SOURCE) ? MIDI_SOURCE_SAM2695
                                                                                    : MIDI_SOURCE_USB);
         }
+        if ((flags & MIDI_TRANSPORT_F_BYTE_SOURCE) && g_packetizers[i] == NULL) {
+            midi_packet_parser_t *pk = (midi_packet_parser_t *)calloc(1, sizeof(*pk));
+            if (pk) midi_packet_parser_reset(pk);
+            g_packetizers[i] = pk;
+        }
         break;
     }
     case MIDI_TRANSPORT_EV_UNREGISTERED:
@@ -677,7 +666,8 @@ static void listen_to_transports(void)
  * Filter queue (MIDI.filter / MIDI.on)
  * ======================================== */
 
-/* Each entry is 12 bytes. Deep enough for a chord or a burst of CCs while the
+/* Each entry is 20 bytes (a SysEx is one entry pointing at its buffer, see
+ * midi_route.h). Deep enough for a chord or a burst of CCs while the
  * script is between MIDI.sleep_ms / UI.process calls. */
 #ifndef MIDI_FILTER_QUEUE_SIZE
 #define MIDI_FILTER_QUEUE_SIZE 64
@@ -692,9 +682,21 @@ static bool filter_sink(const midi_filter_event_t *ev)
     return xQueueSend(g_filter_queue, ev, 0) == pdTRUE;
 }
 
+#if defined(CONFIG_SPIRAM) && !defined(MIDORI_SIM)
+/* SysEx buffers for the filters: PSRAM first, internal RAM is scarce */
+static void *sysex_realloc(void *p, size_t n)
+{
+    return heap_caps_realloc_prefer(p, n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                    MALLOC_CAP_DEFAULT);
+}
+#endif
+
 int MIDI_Filter_init(void)
 {
     if (g_filter_queue != NULL) return 0;
+#if defined(CONFIG_SPIRAM) && !defined(MIDORI_SIM)
+    MIDI_route_set_sysex_alloc(sysex_realloc, heap_caps_free);
+#endif
     g_filter_queue = xQueueCreate(MIDI_FILTER_QUEUE_SIZE, sizeof(midi_filter_event_t));
     if (g_filter_queue == NULL) {
         ESP_LOGE(INPUT_TAG, "Failed to create filter queue");
@@ -705,7 +707,8 @@ int MIDI_Filter_init(void)
 }
 
 bool MIDI_Filter_pop(uint32_t *dst, midi_tmask_t *src, uint8_t *cin,
-                     uint8_t *b1, uint8_t *b2, uint8_t *b3)
+                     uint8_t *b1, uint8_t *b2, uint8_t *b3,
+                     uint8_t **sysex, uint16_t *sysex_len)
 {
     midi_filter_event_t ev;
     if (g_filter_queue == NULL || xQueueReceive(g_filter_queue, &ev, 0) != pdTRUE) {
@@ -713,6 +716,12 @@ bool MIDI_Filter_pop(uint32_t *dst, midi_tmask_t *src, uint8_t *cin,
     }
     *dst = ev.dst; *src = ev.src; *cin = ev.cin;
     *b1 = ev.b1; *b2 = ev.b2; *b3 = ev.b3;
+    if (sysex) {
+        *sysex = ev.sysex;
+        *sysex_len = ev.sysex_len;
+    } else {
+        MIDI_route_sysex_free(ev.sysex);
+    }
     return true;
 }
 
@@ -740,7 +749,12 @@ bool MIDI_Filter_wait(uint32_t timeout_ms)
 
 void MIDI_Filter_flush(void)
 {
-    if (g_filter_queue != NULL) xQueueReset(g_filter_queue);
+    if (g_filter_queue == NULL) return;
+    /* One by one: a SysEx entry owns a buffer */
+    midi_filter_event_t ev;
+    while (xQueueReceive(g_filter_queue, &ev, 0) == pdTRUE) {
+        MIDI_route_sysex_free(ev.sysex);
+    }
 }
 
 /* ========================================

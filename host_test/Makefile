@@ -14,7 +14,7 @@ LDFLAGS ?=
 SRC     = ../src/midi_parser.c test_midi_parser.c
 BIN     = test_midi_parser
 
-ROUTE_SRC = $(TRANSPORT)/src/midi_transport_registry.c ../src/midi_route.c test_midi_route.c
+ROUTE_SRC = $(TRANSPORT)/src/midi_transport_registry.c $(TRANSPORT)/src/midi_packet.c ../src/midi_route.c test_midi_route.c
 ROUTE_BIN = test_midi_route
 
 all: run

@@ -183,16 +183,21 @@ void MIDI_Input_reset_external_clock_from(midi_tmask_t src_bit);
  * parameters so this header does not need midi_route.h.
  */
 int  MIDI_Filter_init(void);
-/* Pop one event. false when empty. */
+/* Pop one event. false when empty. A SysEx comes whole in *sysex (F0..F7,
+ * *sysex_len bytes; NULL for any other message), the caller's to release
+ * with MIDI_route_sysex_free() (midi_route.h). With sysex NULL it is freed
+ * here. */
 bool MIDI_Filter_pop(uint32_t *dst, midi_tmask_t *src, uint8_t *cin,
-                     uint8_t *b1, uint8_t *b2, uint8_t *b3);
+                     uint8_t *b1, uint8_t *b2, uint8_t *b3,
+                     uint8_t **sysex, uint16_t *sysex_len);
 /* Block up to timeout_ms until an event is queued. true if one is. */
 bool MIDI_Filter_wait(uint32_t timeout_ms);
 /* Whether MIDI_Filter_wait() can block. false on a host without tasks
  * (MIDI_INPUT_POLLED): it returns at once there, and the caller sleeps in
  * the VM instead so the host's loop gets the thread back. */
 bool MIDI_Filter_can_wait(void);
-/* Drop everything queued (a script's filters are gone, so are its events). */
+/* Drop everything queued (a script's filters are gone, so are its events),
+ * SysEx buffers freed. */
 void MIDI_Filter_flush(void);
 
 /*

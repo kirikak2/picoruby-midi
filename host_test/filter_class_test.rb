@@ -415,6 +415,34 @@ $__midi_device_resolver__ = nil
 f.output.note_on(60, 10)
 check "...a device that sends to it", 1, $stub[:sent].size
 
+# SysEx through a chain: a filter that takes it, one that does not
+class SysexStamp < MIDI::Filter
+  types :sysex
+  def call(m)
+    m.data[1] = 0x7D   # non-commercial id
+    m
+  end
+end
+class Up < MIDI::Filter
+  types :note_on, :note_off
+  def call(m)
+    m.note += 1
+    m
+  end
+end
+reset
+MIDI.register_filter(:stamp, SysexStamp.new)
+MIDI.register_filter(:up, Up.new)
+MIDI.chain(HOST, AMY, :stamp, :up)
+check "chain C types: sysex and notes", MIDI::FILTER_TYPE_SYSEX | (1 << 8) | (1 << 9),
+      $stub[:filters][[0x01, 0x08]][0]
+$stub[:queue] << [0x08, 0x01, 0x4, 0, 0, 0, [0xF0, 0x41, 0x10, 0xF7]]
+MIDI.run_filters
+check "chain sysex sent whole", [[0x08, :sysex, [0xF0, 0x7D, 0x10, 0xF7]]], $stub[:sent]
+$stub[:sent] = []
+feed(0x01, 0x08, 0x9, 0x90, 60, 100)
+check "chain notes still go", [[0x08, 0x9, 0x90, 61, 100]], $stub[:sent]
+
 puts "#{$passed} passed, #{$failed} failed"
 # A bare mruby has no exit; the failure count above is the result there
 exit($failed == 0 ? 0 : 1) if respond_to?(:exit, true)

@@ -51,6 +51,10 @@ module MIDI
       $stub[:sent] << [mask, cin, b1, b2, b3]
     end
 
+    def _transport_send_sysex(mask, bytes)
+      $stub[:sent] << [mask, :sysex, bytes]
+    end
+
     def _route_watch(mask); $stub[:watch] = mask; end
     def _filter_init; 0; end
 

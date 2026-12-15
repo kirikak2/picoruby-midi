@@ -21,6 +21,7 @@
 #include "../../include/midi.h"
 #include "../../include/midi_route.h"
 #include "midi_transport.h"   /* picoruby-midi_transport */
+#include "midi_packet.h"      /* picoruby-midi_transport */
 
 /* ========================================================================
  * MIDI::Clock (class methods: the one clock of the process)
@@ -251,6 +252,33 @@ mrb_midi_transport_send(mrb_state *mrb, mrb_value self)
     return mrb_nil_value();
 }
 
+static int send_packet_to(void *arg, uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    MIDI_transport_send(*(midi_tmask_t *)arg, 0, cin, b1, b2, b3);
+    return 0;
+}
+
+/* MIDI._transport_send_sysex(mask, bytes): one whole SysEx (an Array of
+ * bytes, F0 first and F7 last), as packets */
+static mrb_value
+mrb_midi_transport_send_sysex(mrb_state *mrb, mrb_value self)
+{
+    mrb_int mask;
+    mrb_value ary;
+    mrb_get_args(mrb, "iA", &mask, &ary);
+    mrb_int n = RARRAY_LEN(ary);
+    if (n <= 0) return mrb_nil_value();
+    uint8_t *bytes = (uint8_t *)mrb_malloc(mrb, (size_t)n);
+    for (mrb_int i = 0; i < n; i++) {
+        mrb_value v = RARRAY_PTR(ary)[i];
+        bytes[i] = mrb_integer_p(v) ? (uint8_t)mrb_integer(v) : 0;
+    }
+    midi_tmask_t m = (midi_tmask_t)mask;
+    midi_packet_send_message(bytes, (size_t)n, send_packet_to, &m);
+    mrb_free(mrb, bytes);
+    return mrb_nil_value();
+}
+
 /* ========================================================================
  * Filters (MIDI.filter / MIDI.on)
  * ======================================================================== */
@@ -282,23 +310,38 @@ mrb_midi_filter_clear(mrb_state *mrb, mrb_value self)
     return mrb_fixnum_value(MIDI_route_clear_filter((midi_tmask_t)src, (uint32_t)dst));
 }
 
-/* MIDI._filter_pop -> [dst_mask, src_bit, cin, b1, b2, b3] or nil */
+/* MIDI._filter_pop -> [dst_mask, src_bit, cin, b1, b2, b3] or nil; a SysEx
+ * has a 7th element, its bytes (F0..F7) as an Array */
 static mrb_value
 mrb_midi_filter_pop(mrb_state *mrb, mrb_value self)
 {
     uint32_t dst;
     midi_tmask_t src;
     uint8_t cin, b1, b2, b3;
-    if (!MIDI_Filter_pop(&dst, &src, &cin, &b1, &b2, &b3)) {
+    uint8_t *sysex = NULL;
+    uint16_t sysex_len = 0;
+    if (!MIDI_Filter_pop(&dst, &src, &cin, &b1, &b2, &b3, &sysex, &sysex_len)) {
         return mrb_nil_value();
     }
-    mrb_value a = mrb_ary_new_capa(mrb, 6);
+    mrb_value data = mrb_nil_value();
+    if (sysex) {
+        int ai = mrb_gc_arena_save(mrb);
+        data = mrb_ary_new_capa(mrb, sysex_len);
+        for (uint16_t i = 0; i < sysex_len; i++) {
+            mrb_ary_push(mrb, data, mrb_fixnum_value(sysex[i]));
+        }
+        mrb_gc_arena_restore(mrb, ai);
+        mrb_gc_protect(mrb, data);
+        MIDI_route_sysex_free(sysex);
+    }
+    mrb_value a = mrb_ary_new_capa(mrb, 7);
     mrb_ary_push(mrb, a, mrb_fixnum_value((mrb_int)dst));
     mrb_ary_push(mrb, a, mrb_fixnum_value(src));
     mrb_ary_push(mrb, a, mrb_fixnum_value(cin));
     mrb_ary_push(mrb, a, mrb_fixnum_value(b1));
     mrb_ary_push(mrb, a, mrb_fixnum_value(b2));
     mrb_ary_push(mrb, a, mrb_fixnum_value(b3));
+    if (sysex) mrb_ary_push(mrb, a, data);
     return a;
 }
 
@@ -478,6 +521,8 @@ mrb_picoruby_midi_gem_init(mrb_state *mrb)
                                   mrb_midi_route_targets_of, MRB_ARGS_REQ(1));
     mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_transport_send),
                                   mrb_midi_transport_send, MRB_ARGS_REQ(5));
+    mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_transport_send_sysex),
+                                  mrb_midi_transport_send_sysex, MRB_ARGS_REQ(2));
     mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_route_watch),
                                   mrb_midi_route_watch, MRB_ARGS_REQ(1));
     mrb_define_module_function_id(mrb, module_MIDI, MRB_SYM(_route_virtual),

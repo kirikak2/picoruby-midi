@@ -24,6 +24,7 @@
 #ifndef MIDI_ROUTE_DEFINED_H_
 #define MIDI_ROUTE_DEFINED_H_
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "midi_transport.h"
@@ -44,13 +45,15 @@ extern "C" {
 /*
  * A route's selection: what it passes, as a set. Bits 0..15 are the
  * channels' voice messages, MIDI_ROUTE_SEL_CLOCK the clock (as for
- * MIDI_ROUTE_CLOCK_ONLY), and MIDI_ROUTE_SEL_ALL everything -- every
- * channel plus all system messages, SysEx included. ALL is on its own;
- * the others combine (channels 1 and 10 plus the clock, say).
+ * MIDI_ROUTE_CLOCK_ONLY), MIDI_ROUTE_SEL_SYSEX SysEx, and MIDI_ROUTE_SEL_ALL
+ * everything -- every channel plus all system messages, SysEx included. ALL
+ * is on its own; the others combine (channels 1 and 10 plus the clock and
+ * SysEx, say).
  */
 #define MIDI_ROUTE_SEL_CHANNELS 0xFFFFu
 #define MIDI_ROUTE_SEL_CLOCK    (1u << 16)
 #define MIDI_ROUTE_SEL_ALL      (1u << 17)
+#define MIDI_ROUTE_SEL_SYSEX    (1u << 18)
 
 /* The selection of a channel argument (0..15, MIDI_ROUTE_ALL_CHANNELS or
  * MIDI_ROUTE_CLOCK_ONLY); 0 for anything else. */
@@ -63,7 +66,8 @@ int MIDI_route_channel(uint32_t sel);
 /* Forward everything from transport `src_bit` to the transports in
  * `dst_mask`. channel is 0..15 to pass only that channel's voice messages,
  * MIDI_ROUTE_ALL_CHANNELS to pass every channel plus system messages
- * (clock, start / stop, SysEx), or MIDI_ROUTE_CLOCK_ONLY for the clock alone.
+ * (clock, start / stop, SysEx), or MIDI_ROUTE_CLOCK_ONLY for the clock alone
+ * (SysEx alone, or with channels: MIDI_route_add_selection).
  * A route to the same source and channel as an existing one adds its
  * destinations to it.
  * Returns 0, or -1 when the arguments are invalid (src_bit not a single
@@ -155,34 +159,71 @@ bool MIDI_route_get_selection(int i, midi_tmask_t *src_bit, midi_tmask_t *dst_ma
  *
  * The queue itself is the port's (a FreeRTOS queue on ESP32): it hands a
  * sink to MIDI_route_set_filter_sink(). Without a sink nothing is diverted.
+ *
+ * SysEx: a filter's types take it as CIN 4's bit (MIDI_FILTER_TYPE_SYSEX),
+ * which stands for every packet of a SysEx (CIN 4..7). Its packets are
+ * gathered per source, and the whole message -- F0 to F7, in a heap buffer
+ * -- is queued as one event when its last packet arrives. Which destinations
+ * take it from the queue is settled at its F0 and holds for the message.
+ * One longer than MIDI_ROUTE_SYSEX_MAX, or arriving while
+ * MIDI_ROUTE_SYSEX_PENDING others wait in the queue, counts as an overflow:
+ * the destinations with overflow BYPASS get it unfiltered (sent on as it
+ * arrives), the others and Ruby's listeners do not.
  */
 #define MIDI_ROUTE_DST_RUBY       (1u << MIDI_TRANSPORT_REGISTRY_SIZE)
 /* Every destination a filter can have */
 #define MIDI_ROUTE_DST_ALL        ((uint32_t)MIDI_TMASK_ALL | MIDI_ROUTE_DST_RUBY)
 #define MIDI_FILTER_MAX           16
 
+/* A filter type bit (bit n = CIN n): CIN 4's bit is the whole SysEx */
+#define MIDI_FILTER_TYPE_SYSEX    (1u << 0x4)
+
+/* Longest SysEx a filter gets (F0 and F7 included) */
+#ifndef MIDI_ROUTE_SYSEX_MAX
+#define MIDI_ROUTE_SYSEX_MAX      8192
+#endif
+/* SysEx messages that may wait in the queue at once */
+#ifndef MIDI_ROUTE_SYSEX_PENDING
+#define MIDI_ROUTE_SYSEX_PENDING  4
+#endif
+
 /* What happens to a packet the queue has no room for */
 #define MIDI_FILTER_OVERFLOW_BYPASS 0   /* sent on unfiltered */
 #define MIDI_FILTER_OVERFLOW_DROP   1   /* dropped */
 
 /* One diverted packet: from `src`, for the destinations in `dst` (transport
- * bits, MIDI_ROUTE_DST_RUBY and / or MIDI_ROUTE_DST_VIRTUAL). */
+ * bits, MIDI_ROUTE_DST_RUBY and / or MIDI_ROUTE_DST_VIRTUAL). A SysEx is
+ * one event with `sysex` set: the whole message (F0..F7, sysex_len bytes),
+ * cin 0x4 and b1..b3 unused. */
 typedef struct {
     uint32_t dst;
     midi_tmask_t src;
     uint8_t cin;
     uint8_t b1, b2, b3;
+    uint16_t sysex_len;
+    uint8_t *sysex;
 } midi_filter_event_t;
 
 /* Queues one event; false when the queue is full. Called from whatever task
- * forwards the packet (the input task, the UI task for UI::Keys). */
+ * forwards the packet (the input task, the UI task for UI::Keys). The
+ * queue takes over an event's `sysex` buffer when it returns true; whoever
+ * takes the event out releases it with MIDI_route_sysex_free(). */
 typedef bool (*midi_filter_sink_t)(const midi_filter_event_t *ev);
 
 void MIDI_route_set_filter_sink(midi_filter_sink_t sink);
 
+/* Release a SysEx buffer of a filter event (NULL: nothing). */
+void MIDI_route_sysex_free(uint8_t *sysex);
+
+/* What SysEx buffers are allocated with (default: realloc / free). A port
+ * that would rather have them in PSRAM sets its own. */
+void MIDI_route_set_sysex_alloc(void *(*realloc_fn)(void *, size_t), void (*free_fn)(void *));
+
 /* Divert packets from `src_bit` to each destination in `dst_mask` whose CIN
- * bit is set in `types` (bit n = CIN n) and, for channel messages, whose
- * channel is `channel` (or any, for MIDI_ROUTE_ALL_CHANNELS). Setting it
+ * bit is set in `types` (bit n = CIN n; MIDI_FILTER_TYPE_SYSEX for SysEx)
+ * and, for channel messages, whose channel is `channel` (or any, for
+ * MIDI_ROUTE_ALL_CHANNELS; system messages have none and are not held
+ * back by it). Setting it
  * again for the same source and destination replaces it.
  * Returns 0, or -1 for invalid arguments or a full table. */
 int MIDI_route_set_filter(midi_tmask_t src_bit, uint32_t dst_mask, uint16_t types,
@@ -195,7 +236,8 @@ int MIDI_route_clear_filter(midi_tmask_t src_bit, uint32_t dst_mask);
 /* Destinations that have a filter from `src_bit` (for the UI). */
 uint32_t MIDI_route_filtered(midi_tmask_t src_bit);
 
-/* Packets the queue had no room for, since start-up. */
+/* Packets the queue had no room for, since start-up (a SysEx counts once,
+ * also when it was too long or too many were waiting). */
 uint32_t MIDI_route_filter_overflows(void);
 
 /*
@@ -207,7 +249,8 @@ uint32_t MIDI_route_filter_overflows(void);
  * A route INTO it (another device's output) is input for the program: the
  * route table never sends it to the transport but queues it for Ruby
  * (MIDI_ROUTE_DST_VIRTUAL in the event, MIDI.on(port) listens), and only the
- * CINs in `types` (bit n = CIN n; 0: nothing is queued). A route from the
+ * CINs in `types` (bit n = CIN n, MIDI_FILTER_TYPE_SYSEX for a whole SysEx;
+ * 0: nothing is queued). A route from the
  * port to itself cannot be made, so nothing loops through it.
  *
  * On Midori it is the "Script" device: the script's midi_out / midi_in.

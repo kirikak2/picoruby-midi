@@ -5,8 +5,11 @@
  */
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 #include "../include/midi_route.h"
 #include "midi_transport.h"   /* picoruby-midi_transport */
+#include "midi_packet.h"      /* picoruby-midi_transport */
 
 typedef struct {
     volatile midi_tmask_t src;   /* single transport bit; 0 = slot unused */
@@ -31,6 +34,24 @@ static volatile uint32_t g_filter_overflows;
 static volatile midi_tmask_t g_watch[2];   /* MIDI_WATCH_APP / MIDI_WATCH_SCRIPT */
 static volatile midi_tmask_t g_virtual;          /* The virtual port's bit, 0: none */
 static volatile uint16_t g_virtual_listen;       /* CINs queued for its input */
+
+/* A SysEx being gathered for the filter queue, one per source (by bit
+ * position), allocated the first time a source sends one. Each source is
+ * forwarded by one task at a time, so its gatherer needs no lock. */
+typedef struct {
+    uint8_t *buf;
+    uint16_t len, cap;
+    bool active;          /* gathering: between F0 and F7 */
+    uint32_t queued;      /* who takes it from the queue (settled at its F0) */
+    midi_tmask_t divert;  /* transports among them (not sent directly) */
+    midi_tmask_t bypass;  /* those that take it unfiltered on an overflow */
+    bool spilling;        /* overflowed: the bypass ones get it directly until its end */
+} sysex_gather_t;
+
+static sysex_gather_t *g_sysex[MIDI_TRANSPORT_REGISTRY_SIZE];
+static volatile int g_sysex_pending;   /* SysEx buffers out in the queue */
+static void *(*g_sysex_realloc)(void *, size_t) = realloc;
+static void (*g_sysex_free)(void *) = free;
 
 static bool single_bit(midi_tmask_t b)
 {
@@ -67,7 +88,8 @@ int MIDI_route_add_selection(midi_tmask_t src_bit, midi_tmask_t dst_mask, uint32
     if (!single_bit(src_bit)) return -1;
     dst_mask &= (midi_tmask_t)~src_bit;       /* no echo back to the source */
     if (dst_mask == 0) return -1;
-    if (sel == 0 || (sel & ~(MIDI_ROUTE_SEL_CHANNELS | MIDI_ROUTE_SEL_CLOCK | MIDI_ROUTE_SEL_ALL))) return -1;
+    if (sel == 0 || (sel & ~(MIDI_ROUTE_SEL_CHANNELS | MIDI_ROUTE_SEL_CLOCK |
+                             MIDI_ROUTE_SEL_SYSEX | MIDI_ROUTE_SEL_ALL))) return -1;
     if ((sel & MIDI_ROUTE_SEL_ALL) && sel != MIDI_ROUTE_SEL_ALL) return -1;
 
     for (int i = 0; i < MIDI_ROUTE_MAX; i++) {
@@ -105,7 +127,7 @@ static void release(midi_tmask_t src, midi_tmask_t dst, uint16_t channels)
             uint8_t status = (uint8_t)(0xB0 | ch);
             if (out) MIDI_transport_send(out, 0, 0xB, status, CCS[k], 0);
             if (to_ruby) {
-                midi_filter_event_t ev = { MIDI_ROUTE_DST_VIRTUAL, src, 0xB, status, CCS[k], 0 };
+                midi_filter_event_t ev = { MIDI_ROUTE_DST_VIRTUAL, src, 0xB, status, CCS[k], 0, 0, NULL };
                 if (!g_filter_sink(&ev)) g_filter_overflows++;
             }
         }
@@ -231,12 +253,14 @@ midi_tmask_t MIDI_route_targets(midi_tmask_t src_bit, uint8_t cin, uint8_t b1)
 {
     int ch = packet_channel(cin, b1);
     bool clock = packet_is_clock(cin, b1);
+    bool sysex = midi_packet_is_sysex(cin, b1);
     midi_tmask_t dst = 0;
     for (int i = 0; i < MIDI_ROUTE_MAX; i++) {
         if (g_routes[i].src != src_bit) continue;
         uint32_t sel = g_routes[i].sel;
         if ((sel & MIDI_ROUTE_SEL_ALL) || (ch >= 0 && (sel & (1u << ch))) ||
-            (clock && (sel & MIDI_ROUTE_SEL_CLOCK))) {
+            (clock && (sel & MIDI_ROUTE_SEL_CLOCK)) ||
+            (sysex && (sel & MIDI_ROUTE_SEL_SYSEX))) {
             dst |= g_routes[i].dst;
             /* Remembered for release(): what removing the route has to stop */
             if ((cin & 0x0F) == 0x9 && !(g_routes[i].sounding & (1u << ch))) {
@@ -357,27 +381,195 @@ void MIDI_route_set_virtual_listen(uint16_t types)
     g_virtual_listen = types;
 }
 
+/* The filters from `src_bit` that take a packet of type bit `type` on
+ * channel `ch` (-1: none) to a destination in `dst_mask` or to Ruby: their
+ * destinations, and in *bypass those that take it unfiltered on overflow. */
+static uint32_t filters_taking(midi_tmask_t src_bit, midi_tmask_t dst_mask, uint16_t type,
+                               int ch, midi_tmask_t *bypass)
+{
+    uint32_t divert = 0;
+    *bypass = 0;
+    if (!g_filter_sink) return 0;
+    uint32_t candidates = (uint32_t)dst_mask | MIDI_ROUTE_DST_RUBY;
+    for (int i = 0; i < MIDI_FILTER_MAX; i++) {
+        if (g_filters[i].src != src_bit) continue;
+        uint32_t d = g_filters[i].dst;
+        if (!(d & candidates)) continue;
+        if (!(g_filters[i].types & type)) continue;
+        /* The channel narrows channel messages; system ones have none */
+        int fc = g_filters[i].channel;
+        if (fc != MIDI_ROUTE_ALL_CHANNELS && ch >= 0 && fc != ch) continue;
+        divert |= d;
+        if (g_filters[i].overflow == MIDI_FILTER_OVERFLOW_BYPASS) *bypass |= (midi_tmask_t)d;
+    }
+    return divert;
+}
+
+/* --- SysEx for the filters -------------------------------------------- */
+
+void MIDI_route_set_sysex_alloc(void *(*realloc_fn)(void *, size_t), void (*free_fn)(void *))
+{
+    if (realloc_fn && free_fn) {
+        g_sysex_realloc = realloc_fn;
+        g_sysex_free = free_fn;
+    }
+}
+
+void MIDI_route_sysex_free(uint8_t *sysex)
+{
+    if (sysex == NULL) return;
+    g_sysex_free(sysex);
+    __atomic_sub_fetch(&g_sysex_pending, 1, __ATOMIC_RELAXED);
+}
+
+static sysex_gather_t *gather_for(midi_tmask_t src_bit)
+{
+    int i = 0;
+    while (i < MIDI_TRANSPORT_REGISTRY_SIZE && (src_bit >> i) != 1) i++;
+    if (i >= MIDI_TRANSPORT_REGISTRY_SIZE) return NULL;
+    if (g_sysex[i] == NULL) g_sysex[i] = (sysex_gather_t *)calloc(1, sizeof(sysex_gather_t));
+    return g_sysex[i];
+}
+
+static int send_one(void *arg, uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    MIDI_transport_send(*(midi_tmask_t *)arg, 0, cin, b1, b2, b3);
+    return 0;
+}
+
+/* Gathered bytes as packets to `mask`: a whole SysEx (F7 last), or the
+ * start of one -- whole CIN 4 packets only, as they were gathered */
+static void send_bytes(midi_tmask_t mask, const uint8_t *bytes, uint16_t len, bool whole)
+{
+    if (mask == 0 || len == 0) return;
+    if (whole) {
+        midi_packet_send_message(bytes, len, send_one, &mask);
+        return;
+    }
+    for (uint16_t i = 0; i + 3 <= len; i += 3) {
+        MIDI_transport_send(mask, 0, 0x4, bytes[i], bytes[i + 1], bytes[i + 2]);
+    }
+}
+
+static void gather_drop(sysex_gather_t *g)
+{
+    if (g->buf) g_sysex_free(g->buf);
+    g->buf = NULL;
+    g->len = g->cap = 0;
+    g->active = false;
+}
+
+/* Too long, or no room: what was gathered goes to the bypass destinations,
+ * the rest of the message follows it there directly */
+static void gather_overflow(sysex_gather_t *g)
+{
+    g_filter_overflows++;
+    send_bytes(g->bypass, g->buf, g->len, false);
+    g->spilling = true;
+    gather_drop(g);
+}
+
+static bool gather_append(sysex_gather_t *g, uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    uint8_t n = midi_packet_length(cin);
+    if (g->len + n > MIDI_ROUTE_SYSEX_MAX) return false;
+    if (g->len + n > g->cap) {
+        uint32_t cap = g->cap ? (uint32_t)g->cap * 2 : 64;
+        if (cap > MIDI_ROUTE_SYSEX_MAX) cap = MIDI_ROUTE_SYSEX_MAX;
+        uint8_t *nb = (uint8_t *)g_sysex_realloc(g->buf, cap);
+        if (nb == NULL) return false;
+        g->buf = nb;
+        g->cap = (uint16_t)cap;
+    }
+    const uint8_t b[3] = { b1, b2, b3 };
+    memcpy(g->buf + g->len, b, n);
+    g->len = (uint16_t)(g->len + n);
+    return true;
+}
+
+/* One SysEx packet from `src_bit` for `dst_mask`: the destinations with a
+ * filter for SysEx and Ruby's listeners get the whole message from the
+ * queue at its end, the others each packet as it comes. */
+static void dispatch_sysex(midi_tmask_t src_bit, midi_tmask_t dst_mask, uint8_t cin,
+                           uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    midi_tmask_t virt = g_virtual;
+    sysex_gather_t *g = NULL;
+    bool start = (b1 == 0xF0);
+    bool end = (cin != 0x4);
+
+    if (start) {
+        g = gather_for(src_bit);
+        if (g) {
+            /* One left open (its end never came) is dropped */
+            if (g->active) gather_drop(g);
+            g->spilling = false;
+            g->divert = 0;
+            midi_tmask_t bypass;
+            uint32_t divert = filters_taking(src_bit, dst_mask, MIDI_FILTER_TYPE_SYSEX, -1, &bypass);
+            uint32_t queued = divert;
+            if (virt && (dst_mask & virt) && g_filter_sink &&
+                (g_virtual_listen & MIDI_FILTER_TYPE_SYSEX)) {
+                queued |= MIDI_ROUTE_DST_VIRTUAL;
+            }
+            if (queued) {
+                g->queued = queued;
+                g->divert = (midi_tmask_t)divert;
+                g->bypass = bypass & (midi_tmask_t)~virt;
+                g->len = 0;
+                g->active = true;
+                if (__atomic_load_n(&g_sysex_pending, __ATOMIC_RELAXED) >= MIDI_ROUTE_SYSEX_PENDING) {
+                    gather_overflow(g);
+                }
+            }
+        }
+    } else {
+        int i = 0;
+        while (i < MIDI_TRANSPORT_REGISTRY_SIZE && (src_bit >> i) != 1) i++;
+        if (i < MIDI_TRANSPORT_REGISTRY_SIZE) g = g_sysex[i];
+    }
+
+    /* Into the virtual port is input for Ruby, never a send to it */
+    midi_tmask_t direct = dst_mask & (midi_tmask_t)~virt;
+    if (g && (g->active || g->spilling)) direct &= (midi_tmask_t)~g->divert;
+    if (g && g->active) {
+        if (!gather_append(g, cin, b1, b2, b3)) {
+            gather_overflow(g);
+        } else if (end) {
+            midi_filter_event_t ev = { g->queued, src_bit, 0x4, 0, 0, 0, g->len, g->buf };
+            g->active = false;
+            __atomic_add_fetch(&g_sysex_pending, 1, __ATOMIC_RELAXED);
+            if (g_filter_sink && g_filter_sink(&ev)) {
+                g->buf = NULL;   /* the queue's now */
+                g->len = g->cap = 0;
+            } else {
+                __atomic_sub_fetch(&g_sysex_pending, 1, __ATOMIC_RELAXED);
+                g_filter_overflows++;
+                send_bytes(g->bypass, g->buf, g->len, true);
+                gather_drop(g);
+            }
+        }
+    }
+    if (g && g->spilling) direct |= g->bypass & dst_mask;
+    if (g && end) {
+        g->spilling = false;
+        g->divert = 0;
+    }
+
+    if (direct != 0) MIDI_transport_send(direct, 0, cin, b1, b2, b3);
+}
+
 void MIDI_route_dispatch(midi_tmask_t src_bit, midi_tmask_t dst_mask, uint8_t cin,
                          uint8_t b1, uint8_t b2, uint8_t b3)
 {
     cin &= 0x0F;
-    uint32_t divert = 0;
-    midi_tmask_t bypass = 0;   /* diverted destinations that take it unfiltered on overflow */
-
-    if (g_filter_sink) {
-        int ch = packet_channel(cin, b1);
-        uint32_t candidates = (uint32_t)dst_mask | MIDI_ROUTE_DST_RUBY;
-        for (int i = 0; i < MIDI_FILTER_MAX; i++) {
-            if (g_filters[i].src != src_bit) continue;
-            uint32_t d = g_filters[i].dst;
-            if (!(d & candidates)) continue;
-            if (!(g_filters[i].types & (1u << cin))) continue;
-            int fc = g_filters[i].channel;
-            if (fc != MIDI_ROUTE_ALL_CHANNELS && fc != ch) continue;
-            divert |= d;
-            if (g_filters[i].overflow == MIDI_FILTER_OVERFLOW_BYPASS) bypass |= (midi_tmask_t)d;
-        }
+    if (midi_packet_is_sysex(cin, b1)) {
+        dispatch_sysex(src_bit, dst_mask, cin, b1, b2, b3);
+        return;
     }
+    midi_tmask_t bypass;   /* diverted destinations that take it unfiltered on overflow */
+    uint32_t divert = filters_taking(src_bit, dst_mask, (uint16_t)(1u << cin),
+                                     packet_channel(cin, b1), &bypass);
 
     midi_tmask_t direct = dst_mask & (midi_tmask_t)~divert;
     /* Into the virtual port is input for Ruby, never a send to its transport
@@ -390,7 +582,7 @@ void MIDI_route_dispatch(midi_tmask_t src_bit, midi_tmask_t dst_mask, uint8_t ci
     }
     bypass &= (midi_tmask_t)~virt;
     if (queued) {
-        midi_filter_event_t ev = { queued, src_bit, cin, b1, b2, b3 };
+        midi_filter_event_t ev = { queued, src_bit, cin, b1, b2, b3, 0, NULL };
         if (!g_filter_sink(&ev)) {
             g_filter_overflows++;
             direct |= bypass;

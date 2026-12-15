@@ -646,16 +646,16 @@ module MIDI
   #   input = MIDI::Input.new(MIDI::Device.new(kb))
   #   input.on(:note_on) { |e| puts e[:note] }
   #
-  # Channel messages and the system realtime ones (clock, start, continue,
-  # stop, system reset) come through; SysEx does not (MIDI.on does not
-  # take it). Event Hashes: type:, source: (the source's name, or nil),
-  # channel:, and note: / velocity:, cc: / value:, program:, value: (pitch
-  # bend, -8192..8191), note: / pressure:, pressure: by type.
+  # Channel messages, the system realtime ones (clock, start, continue,
+  # stop, system reset) and SysEx come through. Event Hashes: type:,
+  # source: (the source's name, or nil), channel:, and note: / velocity:,
+  # cc: / value:, program:, value: (pitch bend, -8192..8191), note: /
+  # pressure:, pressure:, data: (a SysEx's bytes, F0..F7) by type.
   class Input
     # What it listens to
     EVENT_TYPES = [:note_off, :note_on, :poly_aftertouch, :control_change,
                    :program_change, :channel_pressure, :pitch_bend,
-                   :clock, :start, :continue, :stop, :system_reset]
+                   :clock, :start, :continue, :stop, :system_reset, :sysex]
 
     # @param device [MIDI::Device] MIDI device to read from
     # @param auto_process [Boolean] If true, register for auto-processing
@@ -762,6 +762,8 @@ module MIDI
         e[:pressure] = m.data2
       when :channel_pressure
         e[:pressure] = m.data1
+      when :sysex
+        e[:data] = m.data
       end
       e
     end
