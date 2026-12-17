@@ -89,7 +89,8 @@ through a filter that changes notes differently each time.
 ### The MIDI clock
 
 `MIDI::Clock` is the master clock: one per process, run in C by the port
-(an esp_timer on ESP32), and a MIDI device that only sends. Route it to
+(an esp_timer on ESP32, `MIDI_task()` on RP2040 / RP2350), and a MIDI
+device that only sends. Route it to
 where the clock should go:
 
 ```ruby
@@ -262,19 +263,51 @@ ports:
 - `src/midi_route.c` - Route table for `MIDI.route`
 - `ports/esp32/midi.c` - ESP32 port: the clock (an esp_timer; a transport
   and route source of its own), FreeRTOS input task
+- `ports/rp2350/midi.c` - RP2040 / RP2350 port (pico-sdk, no RTOS): the
+  clock, the note scheduler and the input pass, all driven by
+  `MIDI_task()` (see below)
 
 Transports plug in via the `midi_transport_t` interface of
 [picoruby-midi_transport](https://github.com/kirikak2/picoruby-midi_transport)
 (`midi_transport.h`), which this gem depends on: the transport registry,
 one bit of the transport mask per transport, lives there. Transport gems
 register themselves there and report connects, disconnects and input with
-`MIDI_transport_notify()`; the ESP32 port listens (`transport_listener` in
-`ports/esp32/midi.c`) and reads them with the input task. A transport gem
+`MIDI_transport_notify()`; the port listens (`transport_listener` in
+`ports/*/midi.c`) and reads them with the input task. A transport gem
 needs picoruby-midi_transport only, not this gem.
+
+### RP2040 / RP2350
+
+The pico-sdk port has no task and no timer interrupt of its own: what it
+sends ends up in a transport such as picoruby-usb_midi_host, which talks
+to TinyUSB, and TinyUSB is not to be called from the alarm interrupt a
+pico-sdk timer would use. The application calls one function from task
+context instead ([ports/rp2350/midi_rp2350.h](ports/rp2350/midi_rp2350.h)):
+
+```c
+#include "midi_rp2350.h"
+
+/* As often as the loop that pumps the USB stack runs */
+MIDI_task();   /* clock ticks and note offs that are due, then the input pass */
+
+/* Optional, once at boot: take the port's buffers and the SysEx gathered
+ * for Ruby from another heap (PSRAM) when the C heap is small */
+MIDI_set_allocator(my_realloc, my_free);
+```
+
+- The clock and the note scheduler keep absolute due times, so their
+  timing is as fine as the loop calling `MIDI_task()`. After a stall, at
+  most four late clock ticks go out and the clock starts again from now.
+- `MIDI_Filter_wait()` never blocks (`MIDI_Filter_can_wait()` is false):
+  blocking in C would stop every Ruby task. `MIDI.sleep_ms` sleeps in the
+  VM in short steps instead and runs the filters between them.
+- Nothing here takes a lock: the VM and `MIDI_task()` are expected to run
+  on the same core, in task context.
 
 ## Notes
 
 - Default PPQ is 24 (MIDI standard).
-- The note scheduler runs from the same 1 ms timer as the clock, so
-  `trigger` is non-blocking and multitouch-safe.
+- `trigger` is non-blocking and multitouch-safe: the note off comes from
+  the note scheduler in C (a 1 ms esp_timer on ESP32, `MIDI_task()` on
+  RP2040 / RP2350).
 - mruby and mrubyc bindings are at feature parity.
