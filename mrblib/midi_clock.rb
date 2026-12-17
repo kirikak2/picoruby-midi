@@ -40,9 +40,12 @@ module MIDI
         hardware? ? _current_bpm : (@bpm || 120.0)
       end
 
-      # Set the tempo (clamped to 20..300)
+      # Set the tempo (clamped to 20..300). Not Float#clamp: it comes from
+      # mruby-compar-ext, which a build may leave out.
       def bpm=(value)
-        value = value.to_f.clamp(20.0, 300.0)
+        value = value.to_f
+        value = 20.0 if value < 20.0
+        value = 300.0 if value > 300.0
         if hardware?
           _set_bpm(value)
         else
