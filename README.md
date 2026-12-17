@@ -294,20 +294,24 @@ MIDI_task();   /* clock ticks and note offs that are due, then the input pass */
  * for Ruby from another heap (PSRAM) when the C heap is small */
 MIDI_set_allocator(my_realloc, my_free);
 
-/* Optional, every millisecond from a periodic interrupt: the clock and the
- * note scheduler, so they keep time whatever the VM does. MIDI_task() then
- * does the input pass only. */
+/* Optional, every millisecond from a periodic interrupt: the clock, the
+ * note scheduler and the input pass (routing, filters), so they keep time
+ * whatever the VM does. MIDI_task() then does nothing. */
 MIDI_tick();
 ```
 
-- The clock and the note scheduler keep absolute due times, so their
-  timing is as fine as the loop calling `MIDI_task()`, or `MIDI_tick()`
-  once that is used. After a stall, at most four late clock ticks go out
+- The clock and the note scheduler keep absolute due times, and routing
+  forwards what came in, so their timing is as fine as the loop calling
+  `MIDI_task()`, or `MIDI_tick()` once that is used. Driven by a busy VM,
+  a device's clock forwarded to another reached it in bunches, which a
+  computer read as a lower tempo (135 BPM as 130); from a 1 ms interrupt
+  it keeps its spacing. After a stall, at most four late clock ticks go out
   and the clock starts again from now.
 - With `MIDI_tick()` in an interrupt, what it sends goes through the
   transports from there, and the API called from task context takes
-  `MIDI_port_lock()` / `MIDI_port_unlock()` around the clock, the scheduler
-  and the filter queue. The port's definitions are weak no-ops; the
+  `MIDI_port_lock()` / `MIDI_port_unlock()` around the clock, the scheduler,
+  the input state and the filter queue. The route table is read there
+  unlocked, as the ESP32 port's input task reads it. The port's definitions are weak no-ops; the
   application defines them to mask that interrupt (doing nothing inside
   it), and they must nest.
 - `MIDI_Filter_wait()` never blocks (`MIDI_Filter_can_wait()` is false):

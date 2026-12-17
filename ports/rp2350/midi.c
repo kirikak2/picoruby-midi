@@ -11,12 +11,15 @@
  * the input sources. The application calls it from the loop that pumps the
  * USB stack (on harucom-os: usb_host_task()).
  *
- * The clock and the note scheduler can also be driven on their own by
- * MIDI_tick(), from a periodic interrupt, so their timing does not depend
- * on the VM (a frame drawn, a line printed). Once MIDI_tick() has been
- * called, MIDI_task() does the input pass only. The API called from task
- * context then takes MIDI_port_lock() around the clock and the scheduler;
- * the application defines it to keep that interrupt out.
+ * Or MIDI_tick() does all of it from a periodic interrupt, so the timing of
+ * the clock, of scheduled note offs and of routing (a device's clock
+ * forwarded to another) does not depend on the VM (a frame drawn, a line
+ * printed). Once MIDI_tick() has been called, MIDI_task() does nothing.
+ * The API called from task context then takes MIDI_port_lock() around what
+ * the interrupt also touches (the clock, the scheduler, the input state,
+ * the filter queue); the application defines it to keep that interrupt
+ * out. The route table is read there unlocked, as the ESP32 port's input
+ * task reads it.
  *
  * Everything on one core. Apart from MIDI_tick(), do not call this API
  * from an interrupt handler.
@@ -53,7 +56,7 @@ static inline uint64_t now_us(void)
 __attribute__((weak)) void MIDI_port_lock(void) {}
 __attribute__((weak)) void MIDI_port_unlock(void) {}
 
-/* MIDI_tick() drives the clock and the scheduler: MIDI_task() leaves them */
+/* MIDI_tick() drives everything: MIDI_task() does nothing */
 static volatile bool g_ticked_elsewhere = false;
 
 /* ========================================
@@ -447,12 +450,19 @@ void MIDI_Input_deinit(void)
 
 int MIDI_Input_start(void)
 {
-    if (g_input_running) return 0;
-    if (!sources_wanted()) return -1;
-    reset_parsers();
-    g_input_running = true;
-    g_input_was_started = true;
-    return 0;
+    MIDI_port_lock();
+    int ret = 0;
+    if (!g_input_running) {
+        if (sources_wanted()) {
+            reset_parsers();
+            g_input_running = true;
+            g_input_was_started = true;
+        } else {
+            ret = -1;
+        }
+    }
+    MIDI_port_unlock();
+    return ret;
 }
 
 bool MIDI_Input_was_started(void)
@@ -479,11 +489,13 @@ int MIDI_route_start_source(midi_tmask_t src_bit)
 
 void MIDI_Input_stop(void)
 {
-    if (!g_input_running) return;
+    MIDI_port_lock();
     /* Routes still need it */
-    if (MIDI_route_active()) return;
-    g_input_running = false;
-    reset_parsers();
+    if (g_input_running && !MIDI_route_active()) {
+        g_input_running = false;
+        reset_parsers();
+    }
+    MIDI_port_unlock();
 }
 
 bool MIDI_Input_is_running(void)
@@ -499,7 +511,9 @@ float MIDI_Input_get_external_bpm_from(midi_tmask_t src_bit)
 void MIDI_Input_reset_external_clock_from(midi_tmask_t src_bit)
 {
     midi_parser_t *p = parser_for(src_bit);
+    MIDI_port_lock();
     if (p) midi_parser_reset_external_clock(p);
+    MIDI_port_unlock();
 }
 
 /* What the transports report (picoruby-midi_transport's events); see
@@ -696,6 +710,7 @@ void MIDI_tick(void)
     uint64_t now = now_us();
     clock_poll(now);
     if (g_scheduler_running) midi_scheduler_tick(now);
+    input_poll();
 
     in_tick = false;
 }
@@ -712,8 +727,8 @@ void MIDI_task(void)
         uint64_t now = now_us();
         clock_poll(now);
         if (g_scheduler_running) midi_scheduler_tick(now);
+        input_poll();
     }
-    input_poll();
 
     in_task = false;
 }

@@ -23,10 +23,11 @@ extern "C" {
 void MIDI_task(void);
 
 /*
- * Drive the clock and the note scheduler only, from a periodic interrupt
- * (every millisecond, say) so their timing does not depend on how busy the
- * VM is. Once it has been called, MIDI_task() leaves them to it and does
- * the input pass only. What it sends goes through the transports from the
+ * Drive the clock, the note scheduler and the input pass (routing,
+ * filters) from a periodic interrupt (every millisecond, say), so their
+ * timing does not depend on how busy the VM is: a device's clock routed to
+ * another goes on within the period. Once it has been called, MIDI_task()
+ * does nothing. What it sends goes through the transports from the
  * interrupt, so they have to allow that (picoruby-usb_midi_host does when
  * the application runs tuh_task() from the same interrupt).
  */
@@ -34,11 +35,11 @@ void MIDI_tick(void);
 
 /*
  * The lock the API takes, in task context, around the clock, the note
- * scheduler and the filter queue. The port's own definitions are weak and
- * do nothing, which is right without MIDI_tick() or with it called from
- * task context. An application calling MIDI_tick() from an interrupt
- * defines both to keep that interrupt out (doing nothing inside it). They
- * must nest.
+ * scheduler, the input state and the filter queue. The port's own
+ * definitions are weak and do nothing, which is right without MIDI_tick()
+ * or with it called from task context. An application calling MIDI_tick()
+ * from an interrupt defines both to keep that interrupt out (doing nothing
+ * inside it). They must nest.
  */
 void MIDI_port_lock(void);
 void MIDI_port_unlock(void);
