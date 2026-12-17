@@ -11,9 +11,15 @@
  * the input sources. The application calls it from the loop that pumps the
  * USB stack (on harucom-os: usb_host_task()).
  *
- * The VM and MIDI_task() run on the same core and C functions are not
- * preempted by the VM's task switches, so nothing here takes a lock. Do not
- * call this API from an interrupt handler.
+ * The clock and the note scheduler can also be driven on their own by
+ * MIDI_tick(), from a periodic interrupt, so their timing does not depend
+ * on the VM (a frame drawn, a line printed). Once MIDI_tick() has been
+ * called, MIDI_task() does the input pass only. The API called from task
+ * context then takes MIDI_port_lock() around the clock and the scheduler;
+ * the application defines it to keep that interrupt out.
+ *
+ * Everything on one core. Apart from MIDI_tick(), do not call this API
+ * from an interrupt handler.
  */
 
 #include <stdlib.h>
@@ -41,6 +47,14 @@ static inline uint64_t now_us(void)
 {
     return time_us_64();
 }
+
+/* Default lock: nothing to keep out while MIDI_tick() is not used, or is
+ * called from task context (midi_rp2350.h) */
+__attribute__((weak)) void MIDI_port_lock(void) {}
+__attribute__((weak)) void MIDI_port_unlock(void) {}
+
+/* MIDI_tick() drives the clock and the scheduler: MIDI_task() leaves them */
+static volatile bool g_ticked_elsewhere = false;
 
 /* ========================================
  * Allocator (midi_rp2350.h)
@@ -185,16 +199,20 @@ static void clock_poll(uint64_t now)
 int MIDI_Clock_init(void)
 {
     if (g_clock_initialized) return 0;
+    MIDI_port_lock();
     g_clock_period_us = clock_period_us(clock_current_bpm());
     g_clock_next_us = now_us() + g_clock_period_us;
     g_clock_initialized = true;
+    MIDI_port_unlock();
     return 0;
 }
 
 void MIDI_Clock_deinit(void)
 {
+    MIDI_port_lock();
     g_clock_initialized = false;
     g_clock_running = false;
+    MIDI_port_unlock();
 }
 
 midi_tmask_t MIDI_Clock_bit(void)
@@ -204,8 +222,10 @@ midi_tmask_t MIDI_Clock_bit(void)
 
 void MIDI_Clock_set_bpm(float bpm)
 {
+    MIDI_port_lock();
     midi_clock_gen_set_bpm(bpm);
     clock_retime();
+    MIDI_port_unlock();
 }
 
 float MIDI_Clock_get_bpm(void)
@@ -215,8 +235,10 @@ float MIDI_Clock_get_bpm(void)
 
 void MIDI_Clock_set_follow_bpm(float bpm)
 {
+    MIDI_port_lock();
     g_clock_follow_bpm = bpm > 0.0f ? bpm : 0.0f;
     clock_retime();
+    MIDI_port_unlock();
 }
 
 float MIDI_Clock_current_bpm(void)
@@ -227,24 +249,30 @@ float MIDI_Clock_current_bpm(void)
 void MIDI_Clock_start(void)
 {
     if (MIDI_Clock_init() != 0) return;
+    MIDI_port_lock();
     g_clock_running = true;
     clock_send(MIDI_STATUS_START);
     /* The first clock after Start marks the downbeat: start the period
      * afresh */
     g_clock_next_us = now_us() + g_clock_period_us;
+    MIDI_port_unlock();
 }
 
 void MIDI_Clock_continue(void)
 {
     if (MIDI_Clock_init() != 0) return;
+    MIDI_port_lock();
     g_clock_running = true;
     clock_send(MIDI_STATUS_CONTINUE);
+    MIDI_port_unlock();
 }
 
 void MIDI_Clock_stop(void)
 {
+    MIDI_port_lock();
     g_clock_running = false;
     clock_send(MIDI_STATUS_STOP);
+    MIDI_port_unlock();
 }
 
 void MIDI_Clock_reset(void)
@@ -265,8 +293,11 @@ uint32_t MIDI_Clock_count(void)
 uint32_t MIDI_Clock_us_to_next(void)
 {
     if (!g_clock_initialized) return 0;
+    MIDI_port_lock();
+    uint64_t next = g_clock_next_us;
+    MIDI_port_unlock();
     uint64_t now = now_us();
-    return now >= g_clock_next_us ? 0 : (uint32_t)(g_clock_next_us - now);
+    return now >= next ? 0 : (uint32_t)(next - now);
 }
 
 void MIDI_Clock_set_callback(midi_clock_callback_t callback)
@@ -530,12 +561,18 @@ static midi_filter_event_t *g_filter_queue = NULL;
 static uint32_t g_filter_head;
 static uint32_t g_filter_tail;
 
+/* Pushed from task context (the input pass) and, for a filter on a route
+ * from the clock, from MIDI_tick(): the lock keeps the two apart */
 static bool filter_sink(const midi_filter_event_t *ev)
 {
-    if (g_filter_head - g_filter_tail >= MIDI_FILTER_QUEUE_SIZE) return false;
-    g_filter_queue[g_filter_head & FILTER_QUEUE_MASK] = *ev;
-    g_filter_head++;
-    return true;
+    MIDI_port_lock();
+    bool ok = g_filter_head - g_filter_tail < MIDI_FILTER_QUEUE_SIZE;
+    if (ok) {
+        g_filter_queue[g_filter_head & FILTER_QUEUE_MASK] = *ev;
+        g_filter_head++;
+    }
+    MIDI_port_unlock();
+    return ok;
 }
 
 int MIDI_Filter_init(void)
@@ -554,9 +591,16 @@ bool MIDI_Filter_pop(uint32_t *dst, midi_tmask_t *src, uint8_t *cin,
                      uint8_t *b1, uint8_t *b2, uint8_t *b3,
                      uint8_t **sysex, uint16_t *sysex_len)
 {
-    if (g_filter_queue == NULL || g_filter_head == g_filter_tail) return false;
-    midi_filter_event_t ev = g_filter_queue[g_filter_tail & FILTER_QUEUE_MASK];
-    g_filter_tail++;
+    if (g_filter_queue == NULL) return false;
+    MIDI_port_lock();
+    bool got = g_filter_head != g_filter_tail;
+    midi_filter_event_t ev;
+    if (got) {
+        ev = g_filter_queue[g_filter_tail & FILTER_QUEUE_MASK];
+        g_filter_tail++;
+    }
+    MIDI_port_unlock();
+    if (!got) return false;
     *dst = ev.dst; *src = ev.src; *cin = ev.cin;
     *b1 = ev.b1; *b2 = ev.b2; *b3 = ev.b3;
     if (sysex) {
@@ -582,9 +626,8 @@ bool MIDI_Filter_wait(uint32_t timeout_ms)
 void MIDI_Filter_flush(void)
 {
     if (g_filter_queue == NULL) return;
-    while (g_filter_head != g_filter_tail) {
-        MIDI_route_sysex_free(g_filter_queue[g_filter_tail & FILTER_QUEUE_MASK].sysex);
-        g_filter_tail++;
+    midi_filter_event_t ev;
+    while (MIDI_Filter_pop(&ev.dst, &ev.src, &ev.cin, &ev.b1, &ev.b2, &ev.b3, NULL, NULL)) {
     }
 }
 
@@ -605,34 +648,57 @@ static void scheduler_send_packet(midi_tmask_t transport_mask, uint8_t cin,
 int MIDI_Note_scheduler_init(void)
 {
     if (g_scheduler_running) return 0;
+    MIDI_port_lock();
     midi_scheduler_core_init();
     midi_scheduler_set_send_callback(scheduler_send_packet);
     g_scheduler_running = true;
+    MIDI_port_unlock();
     return 0;
 }
 
 void MIDI_Note_scheduler_deinit(void)
 {
+    MIDI_port_lock();
     g_scheduler_running = false;
     midi_scheduler_core_deinit();
+    MIDI_port_unlock();
 }
 
 int MIDI_Note_trigger(midi_tmask_t transport_mask, uint8_t channel, uint8_t note,
                       uint8_t velocity, uint32_t duration_ms)
 {
     if (!g_scheduler_running && MIDI_Note_scheduler_init() != 0) return -1;
-    return midi_scheduler_trigger(transport_mask, channel, note, velocity,
-                                  duration_ms, now_us());
+    MIDI_port_lock();
+    int ret = midi_scheduler_trigger(transport_mask, channel, note, velocity,
+                                     duration_ms, now_us());
+    MIDI_port_unlock();
+    return ret;
 }
 
 void MIDI_Note_scheduler_clear(void)
 {
+    MIDI_port_lock();
     midi_scheduler_clear();
+    MIDI_port_unlock();
 }
 
 /* ========================================
  * MIDI_task (midi_rp2350.h)
  * ======================================== */
+
+void MIDI_tick(void)
+{
+    static volatile bool in_tick = false;
+    if (in_tick) return;
+    in_tick = true;
+    g_ticked_elsewhere = true;
+
+    uint64_t now = now_us();
+    clock_poll(now);
+    if (g_scheduler_running) midi_scheduler_tick(now);
+
+    in_tick = false;
+}
 
 void MIDI_task(void)
 {
@@ -642,9 +708,11 @@ void MIDI_task(void)
     if (in_task) return;
     in_task = true;
 
-    uint64_t now = now_us();
-    clock_poll(now);
-    if (g_scheduler_running) midi_scheduler_tick(now);
+    if (!g_ticked_elsewhere) {
+        uint64_t now = now_us();
+        clock_poll(now);
+        if (g_scheduler_running) midi_scheduler_tick(now);
+    }
     input_poll();
 
     in_task = false;

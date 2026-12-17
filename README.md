@@ -264,8 +264,8 @@ ports:
 - `ports/esp32/midi.c` - ESP32 port: the clock (an esp_timer; a transport
   and route source of its own), FreeRTOS input task
 - `ports/rp2350/midi.c` - RP2040 / RP2350 port (pico-sdk, no RTOS): the
-  clock, the note scheduler and the input pass, all driven by
-  `MIDI_task()` (see below)
+  clock, the note scheduler and the input pass, driven by `MIDI_task()`
+  and optionally `MIDI_tick()` (see below)
 
 Transports plug in via the `midi_transport_t` interface of
 [picoruby-midi_transport](https://github.com/kirikak2/picoruby-midi_transport)
@@ -293,21 +293,33 @@ MIDI_task();   /* clock ticks and note offs that are due, then the input pass */
 /* Optional, once at boot: take the port's buffers and the SysEx gathered
  * for Ruby from another heap (PSRAM) when the C heap is small */
 MIDI_set_allocator(my_realloc, my_free);
+
+/* Optional, every millisecond from a periodic interrupt: the clock and the
+ * note scheduler, so they keep time whatever the VM does. MIDI_task() then
+ * does the input pass only. */
+MIDI_tick();
 ```
 
 - The clock and the note scheduler keep absolute due times, so their
-  timing is as fine as the loop calling `MIDI_task()`. After a stall, at
-  most four late clock ticks go out and the clock starts again from now.
+  timing is as fine as the loop calling `MIDI_task()`, or `MIDI_tick()`
+  once that is used. After a stall, at most four late clock ticks go out
+  and the clock starts again from now.
+- With `MIDI_tick()` in an interrupt, what it sends goes through the
+  transports from there, and the API called from task context takes
+  `MIDI_port_lock()` / `MIDI_port_unlock()` around the clock, the scheduler
+  and the filter queue. The port's definitions are weak no-ops; the
+  application defines them to mask that interrupt (doing nothing inside
+  it), and they must nest.
 - `MIDI_Filter_wait()` never blocks (`MIDI_Filter_can_wait()` is false):
   blocking in C would stop every Ruby task. `MIDI.sleep_ms` sleeps in the
   VM in short steps instead and runs the filters between them.
-- Nothing here takes a lock: the VM and `MIDI_task()` are expected to run
-  on the same core, in task context.
+- Everything runs on one core: the VM, `MIDI_task()` and the interrupt
+  calling `MIDI_tick()`.
 
 ## Notes
 
 - Default PPQ is 24 (MIDI standard).
 - `trigger` is non-blocking and multitouch-safe: the note off comes from
-  the note scheduler in C (a 1 ms esp_timer on ESP32, `MIDI_task()` on
-  RP2040 / RP2350).
+  the note scheduler in C (a 1 ms esp_timer on ESP32, `MIDI_tick()` or
+  `MIDI_task()` on RP2040 / RP2350).
 - mruby and mrubyc bindings are at feature parity.

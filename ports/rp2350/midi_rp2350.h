@@ -23,6 +23,27 @@ extern "C" {
 void MIDI_task(void);
 
 /*
+ * Drive the clock and the note scheduler only, from a periodic interrupt
+ * (every millisecond, say) so their timing does not depend on how busy the
+ * VM is. Once it has been called, MIDI_task() leaves them to it and does
+ * the input pass only. What it sends goes through the transports from the
+ * interrupt, so they have to allow that (picoruby-usb_midi_host does when
+ * the application runs tuh_task() from the same interrupt).
+ */
+void MIDI_tick(void);
+
+/*
+ * The lock the API takes, in task context, around the clock, the note
+ * scheduler and the filter queue. The port's own definitions are weak and
+ * do nothing, which is right without MIDI_tick() or with it called from
+ * task context. An application calling MIDI_tick() from an interrupt
+ * defines both to keep that interrupt out (doing nothing inside it). They
+ * must nest.
+ */
+void MIDI_port_lock(void);
+void MIDI_port_unlock(void);
+
+/*
  * Where this port's buffers come from (the filter queue, a byte source's
  * packetizer) and the SysEx gathered for Ruby (MIDI_route_set_sysex_alloc).
  * The default is the C library's heap. A board whose SRAM heap is small
