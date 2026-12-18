@@ -65,7 +65,9 @@ module MIDI
     # @param channel [Integer] MIDI channel (0-15, default: 0)
     def pitch_bend(value, channel: 0)
       # Convert to 14-bit unsigned (0-16383, center: 8192)
-      v = (value + 8192).clamp(0, 16383)
+      v = value + 8192
+      v = 0 if v < 0          # not #clamp: mruby-compar-ext may be left out
+      v = 16383 if v > 16383
       lsb = v & 0x7F
       msb = (v >> 7) & 0x7F
       status = PITCH_BEND | (channel & 0x0F)

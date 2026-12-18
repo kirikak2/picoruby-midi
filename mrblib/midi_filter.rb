@@ -170,7 +170,9 @@ module MIDI
     def value=(v)
       case @type
       when :pitch_bend
-        u = (v + 8192).clamp(0, 16383)
+        u = v + 8192
+        u = 0 if u < 0        # not #clamp: mruby-compar-ext may be left out
+        u = 16383 if u > 16383
         @data1 = u & 0x7F
         @data2 = (u >> 7) & 0x7F
       when :program_change, :channel_pressure
