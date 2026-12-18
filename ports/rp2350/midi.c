@@ -9,7 +9,7 @@
  * note scheduler can send from one. Instead MIDI_task() (midi_rp2350.h) does
  * one pass of everything that is due: clock ticks, scheduled note offs and
  * the input sources. The application calls it from the loop that pumps the
- * USB stack (on harucom-os: usb_host_task()).
+ * USB stack (on an RP2350 with PIO-USB: the function that runs tuh_task()).
  *
  * Or MIDI_tick() does all of it from a periodic interrupt, so the timing of
  * the clock, of scheduled note offs and of routing (a device's clock
