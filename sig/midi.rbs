@@ -53,7 +53,7 @@ module MIDI
 
     def initialize: (untyped transport) -> void
     def connected?: () -> bool
-    def info: () -> (Hash[Symbol, untyped] | nil)
+    def info: () -> (Hash[Symbol, untyped] | String | nil)
 
     def note_on: (Integer note, ?Integer velocity, ?channel: Integer) -> Integer
     def note_off: (Integer note, ?Integer velocity, ?channel: Integer) -> Integer

@@ -21,9 +21,10 @@ module MIDI
       @transport.connected?
     end
 
-    # Get device information
+    # Get device information: what the transport's device_info gives (a Hash, a
+    # name, or nil), or its class name when it has none (USB_MIDI_DEVICE, BLE-MIDI)
     def info
-      @transport.device_info
+      @transport.respond_to?(:device_info) ? @transport.device_info : @transport.class.to_s
     end
 
     # --- Channel Voice Messages ---
